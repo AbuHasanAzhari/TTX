@@ -21,6 +21,10 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
 const SNAPSHOT = process.env.SNAPSHOT_PATH || join(__dirname, "rooms.json");
 const ROOM_TTL_MS = 12 * 60 * 60 * 1000;
+/* Versi server, dikirim ke layar fasilitator dan ditampilkan di sampingnya.
+   Separuh fitur susulan ada di sini, jadi tanpa penanda ini tidak ada cara
+   melihat bahwa yang terpasang adalah tampilan baru di atas server lama. */
+const SBUILD = "b48";
 const ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no I, O, 0, 1
 
 /* Optional facilitator passcode. Unset means anyone reaching /host can run an
@@ -54,41 +58,179 @@ const DEFAULTS = {
   leaderboard: true,
 };
 
-/* Answer time for an inject: its own override, else the global default. */
-const limitFor = (room, injId) => {
-  const v = room.times?.[injId];
-  return v === "" || v == null ? room.settings.timeLimit : Number(v);
+/* ---- jendela waktu: empat tingkat, dari yang paling khusus ----------------
+
+   Unit tidak selesai pada waktu yang sama, dan kadang perbedaannya memang
+   disengaja: pertanyaan satu unit lebih berat daripada unit lain di inject yang
+   sama. Karena itu jendela waktu dapat disetel per unit, bukan hanya per inject.
+
+   Urutannya: unit pada inject itu, lalu inject itu, lalu default global. Esai
+   punya rangkaian yang sama, dengan satu tingkat tambahan di belakang: kalau
+   tidak ada yang menyebut jendela esai, ia mengikuti jendela biasa.
+
+   Akibat sampingannya baik untuk penilaian. Bonus kecepatan dihitung terhadap
+   jendela milik unit itu sendiri, jadi unit yang memang diberi waktu lebih
+   panjang tidak otomatis kalah oleh unit yang pertanyaannya ringan. */
+
+const uKey = (injId, peran) => `${injId}::${peran}`;
+const pick = (v) => (v === "" || v == null ? null : Number(v));
+
+/* Jendela menjawab untuk satu unit pada satu inject. */
+const limitFor = (room, injId, peran) => {
+  const u = peran == null ? null : pick(room.utimes?.[uKey(injId, peran)]);
+  if (u != null) return u;
+  const i = pick(room.times?.[injId]);
+  if (i != null) return i;
+  return room.settings.timeLimit;
 };
 
-/* An essay takes longer to write than a tile takes to tap, so essays carry a
-   window of their own: the inject's essay override, else the global essay
-   default, else the ordinary window. */
-const essayBaseFor = (room, injId) => {
-  const v = room.etimes?.[injId];
-  if (v !== "" && v != null) return Number(v);
+/* Esai butuh waktu menulis, bukan hanya waktu memutuskan, jadi ia punya
+   rangkaiannya sendiri sebelum jatuh ke jendela biasa. */
+const essayBaseFor = (room, injId, peran) => {
+  const u = peran == null ? null : pick(room.uetimes?.[uKey(injId, peran)]);
+  if (u != null) return u;
+  const i = pick(room.etimes?.[injId]);
+  if (i != null) return i;
   const g = room.settings?.essayLimit;
-  return g === "" || g == null ? limitFor(room, injId) : Number(g);
+  return g === "" || g == null ? limitFor(room, injId, peran) : Number(g);
 };
 /* Mengetik dan menekan kirim butuh waktu yang bukan kelambatan berpikir, jadi
    kelonggaran ini ditambahkan ke jendela esai dan dipotong dari waktu yang
    dinilai. Esai yang masuk dalam kelonggaran dihitung secepat mungkin. */
 const graceOf = (room) => Math.max(0, Number(room.settings?.essayGrace) || 0);
-const essayLimitFor = (room, injId) => {
-  const base = essayBaseFor(room, injId);
+const essayLimitFor = (room, injId, peran) => {
+  const base = essayBaseFor(room, injId, peran);
   return base ? base + graceOf(room) : base;
 };
-const limitForQ = (room, injId, q) =>
-  (q?.type === "open" ? essayLimitFor(room, injId) : limitFor(room, injId));
+const limitForQ = (room, injId, q) => (q?.type === "open"
+  ? essayLimitFor(room, injId, q?.peran)
+  : limitFor(room, injId, q?.peran));
 
 /* The inject is done when its slowest question is done. Zero anywhere means
-   somebody has no limit at all, so nothing closes on its own. */
+   somebody has no limit at all, so nothing closes on its own.
+
+   Dengan jendela per unit, "paling lambat" harus dihitung dari tiap pertanyaan,
+   bukan dari satu angka milik inject, karena unit yang berbeda bisa punya jam
+   yang berbeda di inject yang sama. */
 function longestLimit(room, inj) {
-  const a = limitFor(room, inj?.id);
-  if (!(inj?.questions || []).some((q) => q.type === "open")) return a;
-  const b = essayLimitFor(room, inj?.id);
-  if (!a || !b) return 0;
-  return Math.max(a, b);
+  const qs = inj?.questions || [];
+  if (!qs.length) return limitFor(room, inj?.id, null);
+  let max = 0;
+  for (const q of qs) {
+    const v = limitForQ(room, inj.id, q);
+    if (!v) return 0;                    // satu saja tanpa batas, inject tak menutup sendiri
+    if (v > max) max = v;
+  }
+  return max;
 }
+
+/* ---- jendela yang dibawa, dan susulan ------------------------------------
+
+   Satu ruangan hanya punya satu jam, dan dulu jam itu ikut berpindah bersama
+   inject. Akibatnya unit yang masih mengerjakan inject lama kehilangan sisa
+   waktunya begitu fasilitator menekan lanjut, padahal unit lain sudah selesai
+   dan tidak ada gunanya menahan mereka menunggu.
+
+   Sekarang waktu yang sudah terpakai dicatat per inject di `spent`, dan inject
+   yang ditinggalkan dalam keadaan masih berutang jawaban dipindah ke `carry`
+   dengan jam aslinya, bukan jam baru. Dua akibatnya yang penting: unit yang
+   tertinggal melanjutkan sisa waktunya, dan susulan yang dibuka nanti juga
+   memakai sisa itu. Tidak ada unit yang bisa memperoleh waktu lebih banyak
+   daripada yang dijadwalkan untuk injectnya, jadi nilai antar unit tetap
+   sebanding. */
+
+/* Waktu yang dipakai semua hitungan ruangan ini. Saat latihan dijeda, waktu
+   berhenti di satu titik, jadi tidak ada satu pun jendela yang terus menyusut
+   sementara ruangan sedang menunggu. */
+const nowOf = (room) => (room && room.pausedAt) || Date.now();
+
+const injById = (room, injId) =>
+  room.deck.injects.find((i) => String(i.id) === String(injId));
+
+/* Siapa yang masih berutang jawaban di inject ini. */
+function owedBy(room, inj) {
+  if (!inj) return [];
+  return Object.values(room.people || {})
+    .filter((p) => (inj.questions || []).some((q) => q.peran === p.peran && !p.answers?.[q.qid]))
+    .map((p) => p.pid);
+}
+
+/* Nomor urut jendela menjawab. Bertambah setiap kali sebuah inject dibuka atau
+   disusulkan, dan ikut tercatat di setiap jawaban. Selama jendela unit masih
+   berjalan, termasuk saat jendela itu berlanjut sebagai susulan, unit boleh
+   menjawab dan mengubah jawabannya. Jawaban dari jendela lain tetap terkunci,
+   jadi susulan yang dibuka ulang tidak bisa dipakai memperbaiki jawaban lama. */
+const nextWin = (room) => (room.winSeq = (room.winSeq || 0) + 1);
+const editableCheck = (p, q, win) => win != null && p.answers?.[q.qid]?.win === win;
+/* Unit yang masih memakai jendela ini: belum menjawab, atau masih bisa mengubah jawabannya. */
+function holdersOf(room, inj, win) {
+  if (!inj) return [];
+  return Object.values(room.people || {})
+    .filter((p) => (inj.questions || []).some((q) => q.peran === p.peran
+      && (!p.answers?.[q.qid] || editableCheck(p, q, win))))
+    .map((p) => p.pid);
+}
+
+/* Waktu yang sudah dipakai inject ini, dibatasi jendelanya sendiri supaya
+   jendela yang sudah lewat tidak tercatat lebih panjang daripada izinnya. */
+function usedOf(room, injId, openedAt) {
+  const limit = longestLimit(room, injById(room, injId)) * 1000;
+  const now = nowOf(room);
+  const run = Math.max(0, now - (openedAt || now));
+  return limit ? Math.min(run, limit) : run;
+}
+
+/* Sisa waktu inject ini. Nol berarti jendelanya tidak pernah menutup sendiri. */
+function leftOf(room, injId) {
+  const limit = longestLimit(room, injById(room, injId)) * 1000;
+  if (!limit) return Infinity;
+  return Math.max(0, limit - ((room.spent || {})[injId] || 0));
+}
+
+/* Jendela bawaan yang sudah tidak berlaku dibereskan saat dibaca, jadi tidak
+   ada timer kedua yang perlu dijaga. Sebuah jendela mati kalau waktunya habis,
+   kuncinya sudah dibuka, atau semua unit sudah menjawab. */
+function sweepCarry(room) {
+  room.carry = room.carry || {};
+  room.spent = room.spent || {};
+  for (const [injId, at] of Object.entries(room.carry)) {
+    const inj = injById(room, injId);
+    const limit = longestLimit(room, inj) * 1000;
+    const dead = !inj || (limit && nowOf(room) - at > limit + 800)
+      || !!(room.keys || {})[injId] || !holdersOf(room, inj, (room.carryWin || {})[injId]).length;
+    if (dead) {
+      room.spent[injId] = usedOf(room, injId, at);
+      delete room.carry[injId];
+      if (room.carryWin) delete room.carryWin[injId];
+    }
+  }
+  return room.carry;
+}
+
+/* Sorotan pilihan dan sorot jawaban salah. Disimpan di ruangan supaya layar
+   fasilitator dan proyektor selalu menampilkan hal yang sama. `sorot` menimpa
+   tanda `!` dari Excel untuk pertanyaan yang diubah saat latihan berjalan. */
+const defaultHl = () => ({ units: {}, wrong: false });
+const hlOf = (room) => room.hl || defaultHl();
+
+/* Begitu jawaban dibuka, semua jendela susulan ikut berhenti. Unit yang masih
+   punya sisa waktu di inject sebelumnya tidak boleh terus menjawab sementara
+   ruangan sudah masuk diskusi dan kunci sudah dekat. Sisa waktunya dicatat
+   apa adanya supaya laporan tetap jujur. */
+function stopAllCarry(room) {
+  room.carry = room.carry || {};
+  room.spent = room.spent || {};
+  for (const [injId, at] of Object.entries(room.carry)) {
+    room.spent[injId] = usedOf(room, injId, at);
+    delete room.carry[injId];
+  }
+  return room.carry;
+}
+
+/* Satu bentuk pesan keadaan, supaya setiap jalur mengirim medan yang sama. */
+const stateMsg = (room) => ({ ...room.state, ran: Object.keys(room.ran || {}),
+  carry: sweepCarry(room), carryWin: room.carryWin || {}, spent: room.spent || {}, paused: room.pausedAt || 0,
+  keyed: Object.keys(room.keys || {}) });
 
 /* Who may do what. The facilitator who opened the room owns it and hands out
    co-host codes, each carrying the role that code grants. */
@@ -120,6 +262,15 @@ function restore() {
     const now = Date.now();
     for (const r of saved) {
       if (now - r.touched > ROOM_TTL_MS) continue;
+      /* Ruangan yang disimpan sebelum rekap ada tidak punya dua medan ini.
+         Diisi di sini sekali, supaya tidak perlu dijaga di setiap pemakaian. */
+      r.ran = r.ran || {};
+      r.keys = r.keys || {};
+      r.recap = r.recap || null;
+      r.spent = r.spent || {};
+      r.carry = r.carry || {};
+      r.utimes = r.utimes || {};
+      r.uetimes = r.uetimes || {};
       rooms.set(r.id, r);
       for (const [code, peran] of Object.entries(r.codes || {})) {
         codeIndex.set(code, { roomId: r.id, peran });
@@ -170,13 +321,17 @@ function armReveal(room) {
   clearReveal(room.id);
   const inj = room.deck.injects[room.state.activeIdx];
   const limit = longestLimit(room, inj);
-  if (!room.settings.autoReveal || !limit) return;
-  const fireIn = limit * 1000 + 1200; // small grace for in-flight answers
+  if (!room.settings.autoReveal || !limit || room.pausedAt) return;
+  /* Susulan berjalan dengan sisa waktu, jadi hitungannya dari jam yang sedang
+     berjalan, bukan dari sekarang. Untuk inject biasa keduanya sama. */
+  const run = Math.max(0, Date.now() - (room.state.openedAt || Date.now()));
+  const fireIn = Math.max(0, limit * 1000 - run) + 1200; // grace for in-flight answers
   revealTimers.set(room.id, setTimeout(() => {
     const r = rooms.get(room.id);
     if (!r || r.state.phase !== "open") return;
-    r.state = { ...r.state, phase: "revealed", keyShown: false };
-    toRoom(r.id, { t: "state", ...r.state });
+    r.state = { ...r.state, phase: "revealed", keyShown: false, phaseAt: Date.now() };
+    stopAllCarry(r);
+    toRoom(r.id, { t: "state", ...stateMsg(r) });
     toRoom(r.id, { t: "roster", people: roster(r) }, true);
     markSnapshot();
   }, fireIn));
@@ -219,7 +374,9 @@ function deckFor(room, peran) {
     injects: room.deck.injects.map((i) => ({
       id: i.id, siklus: i.siklus, condition: i.condition, conditionAlt: i.conditionAlt || "",
       window: i.window,
-      limit: limitFor(room, i.id), elimit: essayLimitFor(room, i.id),
+      /* Jendela unit ini sendiri, bukan jendela inject, karena unit lain pada
+         inject yang sama bisa punya jam yang berbeda. */
+      limit: limitFor(room, i.id, peran), elimit: essayLimitFor(room, i.id, peran),
       questions: i.questions
         .filter((q) => q.peran === peran)
         .map((q) => ({
@@ -240,20 +397,26 @@ function screenDeck(room) {
     injects: room.deck.injects.map((i) => ({
       id: i.id, siklus: i.siklus, condition: i.condition, conditionAlt: i.conditionAlt || "",
       roles: i.roles,
-      limit: limitFor(room, i.id), elimit: essayLimitFor(room, i.id),
+      /* Proyektor menampilkan semua unit sekaligus, jadi yang berarti baginya
+         adalah jendela yang paling lambat menutup. */
+      limit: longestLimit(room, i), elimit: essayLimitFor(room, i.id, null),
       questions: i.questions.map((q) => ({
         qid: q.qid, peran: q.peran, text: q.text, alt: q.alt || "", type: q.type,
         weighted: !!q.weighted,
-        choices: (q.choices || []).map((c) => ({ text: c.text, alt: c.alt || "" })),
+        choices: (q.choices || []).map((c) => ({ text: c.text, alt: c.alt || "", hl: !!c.hl })),
       })),
     })),
   };
 }
 
-/* Participants only learn the key once answering has closed. */
-function sendKey(room) {
-  const inj = room.deck.injects[room.state.activeIdx];
-  if (!inj) return;
+/* Participants only learn the key once answering has closed.
+
+   Kuncinya juga disimpan per inject, tidak sekadar disiarkan sekali lewat.
+   Rekap di proyektor dan riwayat di layar peserta membaca inject yang sudah
+   lewat, dan tanpa simpanan ini keduanya hanya bisa menampilkan jawaban tanpa
+   kunci. Yang disimpan tetap hanya inject yang kuncinya memang sudah dibuka
+   fasilitator, jadi tidak ada kunci yang bocor lebih awal. */
+function keyOf(inj) {
   const key = {};
   inj.questions.forEach((q) => {
     const idx = (q.choices || []).map((c, i) => (c.correct ? i : -1)).filter((i) => i >= 0);
@@ -262,6 +425,14 @@ function sendKey(room) {
     key[q.qid] = { i: idx[0], text: q.choices[idx[0]].text,
       is: idx, texts: idx.map((i) => q.choices[i].text) };
   });
+  return key;
+}
+function sendKey(room) {
+  const inj = room.deck.injects[room.state.activeIdx];
+  if (!inj) return;
+  const key = keyOf(inj);
+  room.keys = room.keys || {};
+  room.keys[inj.id] = key;
   toRoom(room.id, { t: "key", injectId: inj.id, key });
 }
 
@@ -404,15 +575,18 @@ wss.on("connection", (ws) => {
         const room = { id, deck: m.deck, settings, codes, people: {},
           times: m.times || {}, etimes: m.etimes || {},
           hostCodes: {}, ownerKey: newCode() + newCode(),
-          ran: {},
+          ran: {}, keys: {}, recap: null, spent: {}, carry: {}, hl: defaultHl(),
+          utimes: m.utimes || {}, uetimes: m.uetimes || {},
           state: { activeIdx: 0, phase: "lobby", openedAt: null, limit: null, elimit: null },
           touched: Date.now() };
         rooms.set(id, room);
         for (const [c, p] of Object.entries(codes)) codeIndex.set(c, { roomId: id, peran: p });
         sockets.set(ws, { roomId: id, isHost: true, role: "owner", hostName: (m.hostName || "").trim() });
-        send(ws, { t: "hosted", roomId: id, codes, settings, times: room.times,
+        send(ws, { t: "hosted", roomId: id, codes, settings, times: room.times, hl: room.hl,
           etimes: room.etimes, state: room.state, role: "owner",
-          ownerKey: room.ownerKey, hostCodes: room.hostCodes, ran: [] });
+          ownerKey: room.ownerKey, hostCodes: room.hostCodes, ran: [], recap: null,
+          carry: {}, spent: {}, keyed: [], paused: 0, sbuild: SBUILD,
+          utimes: room.utimes || {}, uetimes: room.uetimes || {} });
         pushHosts(room);
         markSnapshot();
         break;
@@ -425,10 +599,13 @@ wss.on("connection", (ws) => {
            let their facilitator back in. Newer rooms want the key. */
         if (byId.ownerKey && String(m.ownerKey || "") !== byId.ownerKey) return send(ws, { t: "denied" });
         sockets.set(ws, { roomId: byId.id, isHost: true, role: "owner", hostName: (m.hostName || "").trim() });
-        send(ws, { t: "hosted", roomId: byId.id, codes: byId.codes,
+        send(ws, { t: "hosted", roomId: byId.id, codes: byId.codes, hl: hlOf(byId),
           settings: byId.settings, times: byId.times || {}, etimes: byId.etimes || {},
+          utimes: byId.utimes || {}, uetimes: byId.uetimes || {},
           state: byId.state, role: "owner", ownerKey: byId.ownerKey,
-          hostCodes: byId.hostCodes || {}, ran: Object.keys(byId.ran || {}) });
+          hostCodes: byId.hostCodes || {}, ran: Object.keys(byId.ran || {}),
+          recap: byId.recap || null, carry: sweepCarry(byId), spent: byId.spent || {},
+          keyed: Object.keys(byId.keys || {}), paused: byId.pausedAt || 0, sbuild: SBUILD });
         send(ws, { t: "roster", people: roster(byId) });
         pushHosts(byId);
         break;
@@ -476,10 +653,13 @@ wss.on("connection", (ws) => {
         room.touched = Date.now();
         sockets.set(ws, { roomId: room.id, isHost: true, role: entry.role,
           hostCode: code, hostName: (m.name || entry.label || "").trim() });
-        send(ws, { t: "cohosted", roomId: room.id, role: entry.role, code,
+        send(ws, { t: "cohosted", roomId: room.id, role: entry.role, code, hl: hlOf(room),
           deck: room.deck, codes: room.codes, settings: room.settings,
-          times: room.times || {}, etimes: room.etimes || {}, state: room.state,
-          ran: Object.keys(room.ran || {}) });
+          times: room.times || {}, etimes: room.etimes || {},
+          utimes: room.utimes || {}, uetimes: room.uetimes || {}, state: room.state,
+          ran: Object.keys(room.ran || {}), keys: room.keys || {},
+          recap: room.recap || null, carry: sweepCarry(room), spent: room.spent || {},
+          paused: room.pausedAt || 0, sbuild: SBUILD });
         send(ws, { t: "roster", people: roster(room) });
         if (room.state.keyShown) sendKey(room);
         pushHosts(room);
@@ -491,6 +671,8 @@ wss.on("connection", (ws) => {
         if (m.settings) byId.settings = { ...byId.settings, ...m.settings };
         if (m.times) byId.times = { ...byId.times, ...m.times };
         if (m.etimes) byId.etimes = { ...byId.etimes, ...m.etimes };
+        if (m.utimes) byId.utimes = { ...byId.utimes, ...m.utimes };
+        if (m.uetimes) byId.uetimes = { ...byId.uetimes, ...m.uetimes };
         /* points-per-question or the mode may have moved — ceilings shift and every
            grade already given has to be recomputed against the new numbers, then
            pushed, or the host and the phones keep showing the old arithmetic */
@@ -502,14 +684,15 @@ wss.on("connection", (ws) => {
           if (pp) send(sk, { t: "ack", me: pp });
         }
         toRoom(byId.id, { t: "settings", settings: byId.settings, times: byId.times,
-          etimes: byId.etimes || {} });
+          etimes: byId.etimes || {}, utimes: byId.utimes || {},
+          uetimes: byId.uetimes || {} });
         /* The window for the inject on screen may have just moved. Push the new
            limit to every device and re-arm the auto-reveal against it, otherwise
            the phones keep counting to the old number. */
         const cur = byId.deck.injects[byId.state.activeIdx];
         if (cur) {
-          byId.state = { ...byId.state, limit: limitFor(byId, cur.id),
-            elimit: essayLimitFor(byId, cur.id) };
+          byId.state = { ...byId.state, limit: longestLimit(byId, cur),
+            elimit: essayLimitFor(byId, cur.id, null) };
           toRoom(byId.id, { t: "state", ...byId.state });
           if (byId.state.phase === "open") armReveal(byId);
         }
@@ -524,6 +707,35 @@ wss.on("connection", (ws) => {
          offset against these replies and counts in server time instead. */
       case "time": {
         send(ws, { t: "time", c: m.c, s: Date.now() });
+        break;
+      }
+
+      /* ---- jeda seluruh jam ----
+         Jam di ruangan ini dihitung dari selisih waktu, bukan dari pencacah yang
+         berdetak, jadi menjeda berarti membekukan titik acuannya dan melanjutkan
+         berarti menggeser semua titik mulai sejauh lamanya jeda. Yang digeser
+         bukan hanya inject yang sedang berjalan, tapi juga tiap jendela susulan
+         yang masih hidup, kalau tidak jendela itu habis diam diam selama ruangan
+         berhenti. */
+      case "pause": {
+        if (!byId || !canDrive(ws)) return;
+        const on = !!m.on;
+        if (on === !!byId.pausedAt) return;
+        if (on) {
+          byId.pausedAt = Date.now();
+          clearReveal(byId.id);
+        } else {
+          const d = Math.max(0, Date.now() - byId.pausedAt);
+          byId.pausedAt = 0;
+          if (byId.state?.openedAt) byId.state.openedAt += d;
+          if (byId.state?.phaseAt) byId.state.phaseAt += d;
+          byId.carry = byId.carry || {};
+          for (const k of Object.keys(byId.carry)) byId.carry[k] += d;
+          if (byId.state?.phase === "open") armReveal(byId);
+        }
+        toRoom(byId.id, { t: "state", ...stateMsg(byId) });
+        markDirty(byId.id);
+        markSnapshot();
         break;
       }
 
@@ -579,7 +791,10 @@ wss.on("connection", (ws) => {
         send(ws, { t: "joined", pid, roomId: room.id, peran: hit.peran,
           deck: deckFor(room, hit.peran), state: room.state,
           settings: room.settings, times: room.times || {}, etimes: room.etimes || {},
-          me: room.people[pid] });
+          utimes: room.utimes || {}, uetimes: room.uetimes || {},
+          me: room.people[pid],
+          ran: Object.keys(room.ran || {}), keys: room.keys || {},
+          carry: sweepCarry(room), spent: room.spent || {}, paused: room.pausedAt || 0 });
         if (room.state.keyShown) sendKey(room); // joined after the key went out
         markDirty(room.id);
         markSnapshot();
@@ -596,7 +811,10 @@ wss.on("connection", (ws) => {
         sockets.set(ws, { roomId: room.id, pid: m.pid });
         send(ws, { t: "joined", pid: m.pid, roomId: room.id, peran: me.peran,
           deck: deckFor(room, me.peran), state: room.state,
-          settings: room.settings, times: room.times || {}, etimes: room.etimes || {}, me });
+          settings: room.settings, times: room.times || {}, etimes: room.etimes || {},
+          utimes: room.utimes || {}, uetimes: room.uetimes || {}, me,
+          ran: Object.keys(room.ran || {}), keys: room.keys || {},
+          carry: sweepCarry(room), spent: room.spent || {}, paused: room.pausedAt || 0 });
         if (room.state.keyShown) sendKey(room);
         markDirty(room.id);
         break;
@@ -606,9 +824,13 @@ wss.on("connection", (ws) => {
       case "watch": {
         if (!byId) return send(ws, { t: "gone" });
         sockets.set(ws, { roomId: byId.id, isScreen: true });
-        send(ws, { t: "screened", roomId: byId.id, deck: screenDeck(byId),
+        send(ws, { t: "screened", roomId: byId.id, deck: screenDeck(byId), hl: hlOf(byId),
           settings: byId.settings, times: byId.times || {}, etimes: byId.etimes || {},
-          state: byId.state, codes: byId.codes });
+          utimes: byId.utimes || {}, uetimes: byId.uetimes || {},
+          state: byId.state, codes: byId.codes,
+          ran: Object.keys(byId.ran || {}), keys: byId.keys || {},
+          recap: byId.recap || null, carry: sweepCarry(byId), spent: byId.spent || {},
+          paused: byId.pausedAt || 0, sbuild: SBUILD });
         send(ws, { t: "roster", people: roster(byId) });
         if (byId.state.keyShown) sendKey(byId);
         break;
@@ -652,9 +874,33 @@ wss.on("connection", (ws) => {
       /* ---- phase changes; the answer clock starts here ---- */
       case "state": {
         if (!byId || !canDrive(ws)) return;
-        const openedAt = m.phase === "open" ? Date.now() : byId.state.openedAt;
+        byId.spent = byId.spent || {};
+        byId.carry = byId.carry || {};
+        /* Inject yang ditinggalkan dalam keadaan masih dibuka: waktunya dicatat,
+           dan kalau ruangan benar benar berpindah sementara masih ada unit yang
+           berutang jawaban, jendelanya dibiarkan hidup dengan jam aslinya.
+           Berhenti di inject yang sama untuk membuka kunci bukan perpindahan,
+           jadi itu menutup jendelanya seperti biasa. */
+        const leaving = byId.deck.injects[byId.state.activeIdx];
+        if (leaving && byId.state.phase === "open") {
+          byId.spent[leaving.id] = usedOf(byId, leaving.id, byId.state.openedAt);
+          const switching = m.activeIdx !== byId.state.activeIdx;
+          const owed = owedBy(byId, leaving);
+          if (switching && owed.length && leftOf(byId, leaving.id) > 1500
+              && !(byId.keys || {})[leaving.id]) {
+            byId.carry[leaving.id] = byId.state.openedAt;
+            byId.carryWin = byId.carryWin || {};
+            byId.carryWin[leaving.id] = byId.state.win;
+          }
+        }
+        /* Membuka sebuah inject lewat jalur biasa berarti memberi jendela penuh
+           lagi, bukan menyambung. Yang menyambung sisa waktu hanya susulan. */
+        const openedAt = m.phase === "open" ? nowOf(byId) : byId.state.openedAt;
+        if (m.phase === "revealed") stopAllCarry(byId);   // jawaban dibuka: semua susulan ikut berhenti
         const inj0 = byId.deck.injects[m.activeIdx];
         if (m.phase === "open" && inj0) {
+          delete byId.spent[inj0.id];
+          delete byId.carry[inj0.id];
           byId.ran = byId.ran || {};
           if (!byId.ran[inj0.id]) {
             byId.ran[inj0.id] = true;
@@ -671,11 +917,23 @@ wss.on("connection", (ws) => {
             toRoom(byId.id, { t: "roster", people: roster(byId) }, true);
           }
         }
-        byId.state = { activeIdx: m.activeIdx, phase: m.phase, openedAt,
+        /* Titik mulai fase yang sedang berjalan, untuk jam baca dan jam diskusi
+           di layar fasilitator. Hanya diperbarui kalau fase atau injectnya benar
+           benar berganti, supaya pesan state yang sama dari co-host tidak
+           mengembalikan jamnya ke nol. */
+        const moved = m.phase !== byId.state.phase || m.activeIdx !== byId.state.activeIdx;
+        const phaseAt = moved || !byId.state.phaseAt ? nowOf(byId) : byId.state.phaseAt;
+        const win = m.phase === "open"
+          ? (!moved && byId.state.phase === "open" && byId.state.win != null ? byId.state.win : nextWin(byId))
+          : byId.state.win;
+        byId.state = { activeIdx: m.activeIdx, phase: m.phase, openedAt, phaseAt, win,
           keyShown: false,
-          limit: inj0 ? limitFor(byId, inj0.id) : byId.settings.timeLimit,
-          elimit: inj0 ? essayLimitFor(byId, inj0.id) : byId.settings.essayLimit };
-        toRoom(byId.id, { t: "state", ...byId.state, ran: Object.keys(byId.ran || {}) });
+          /* Angka ini dipakai proyektor, yang menampilkan semua unit sekaligus,
+             jadi yang berarti baginya adalah jendela yang paling lambat menutup.
+             Tiap peserta menghitung jendelanya sendiri dari decknya. */
+          limit: inj0 ? longestLimit(byId, inj0) : byId.settings.timeLimit,
+          elimit: inj0 ? essayLimitFor(byId, inj0.id, null) : byId.settings.essayLimit };
+        toRoom(byId.id, { t: "state", ...stateMsg(byId) });
         if (m.phase === "open") armReveal(byId); else clearReveal(byId.id);
         markDirty(byId.id);
         markSnapshot();
@@ -687,16 +945,34 @@ wss.on("connection", (ws) => {
         if (!room) return;
         const p = room.people[m.pid];
         if (!p) return;
-        if (room.state.phase !== "open") return send(ws, { t: "locked" });
 
-        const inj = room.deck.injects[room.state.activeIdx];
-        const elapsed = room.state.openedAt ? Date.now() - room.state.openedAt : 0;
+        /* Jawaban membawa nomor injectnya sendiri, jadi unit yang tertinggal
+           tetap bisa mengirim inject lama setelah ruangan pindah. Tanpa nomor
+           itu, yang dimaksud adalah inject yang sedang berjalan, seperti dulu. */
+        const act = room.deck.injects[room.state.activeIdx];
+        const want = m.injectId == null ? act?.id : String(m.injectId);
+        const onActive = act != null && String(act.id) === String(want);
+        const carriedAt = sweepCarry(room)[want];
+        if (onActive ? room.state.phase !== "open" : carriedAt == null) {
+          return send(ws, { t: "locked" });
+        }
+
+        const inj = onActive ? act : injById(room, want);
+        const openedAt = onActive ? room.state.openedAt : carriedAt;
+        if (room.pausedAt) return send(ws, { t: "paused" });
+        const elapsed = openedAt ? nowOf(room) - openedAt : 0;
+        /* Di luar jendela yang sedang berjalan, hanya jawaban pertama yang diterima.
+           Jawaban yang dibuat di jendela yang sama tetap boleh diubah sampai
+           waktunya habis (lihat editableCheck). */
+        const firstOnly = !onActive || !!room.state.catchup;
+        const curWin = onActive ? room.state.win : (room.carryWin || {})[want];
         /* Each question closes on its own clock, so an essay can still be
            arriving after the tiles have locked. */
         let applied = 0, expired = 0;
         for (const [qid, val] of Object.entries(m.answers || {})) {
           const q = inj?.questions.find((x) => x.qid === qid);
           if (!q || q.peran !== p.peran) continue;
+          if (firstOnly && p.answers[qid] && !editableCheck(p, q, curWin)) continue;
           const limit = limitForQ(room, inj?.id, q);
           if (limit && elapsed > limit * 1000 + 800) { expired += 1; continue; }
           applied += 1;
@@ -708,17 +984,17 @@ wss.on("connection", (ws) => {
             const prev = p.answers[qid];
             p.answers[qid] = { picks, choice: picks[0] ?? null,
               text: picks.map((i) => q.choices[i]?.text).filter(Boolean).join("; "),
-              ms: elapsed, changed: (prev?.changed || 0) + (prev ? 1 : 0), ...sc };
+              ms: elapsed, changed: (prev?.changed || 0) + (prev ? 1 : 0), win: curWin, ...sc };
           } else if (q.type === "choice" && room.settings.mode === "auto") {
             const idx = Number(val);
             const sc = scoreAnswer(room, q, idx, elapsed, limit);
             const prev = p.answers[qid];
             p.answers[qid] = { choice: idx, text: q.choices[idx]?.text || "",
-              ms: elapsed, changed: (prev?.changed || 0) + (prev ? 1 : 0), ...sc };
+              ms: elapsed, changed: (prev?.changed || 0) + (prev ? 1 : 0), win: curWin, ...sc };
           } else {
             const text = String(val).trim();
             if (!text) continue;
-            p.answers[qid] = { text, ms: elapsed, correct: null, points: 0, locked: false };
+            p.answers[qid] = { text, ms: elapsed, correct: null, points: 0, locked: false, win: curWin };
           }
         }
         if (!applied) return send(ws, expired ? { t: "timeup" } : { t: "ack", me: p });
@@ -730,16 +1006,94 @@ wss.on("connection", (ws) => {
         }
         retally(room, p);
         send(ws, { t: "ack", me: p });
+        /* Jawaban yang masuk lewat jendela bawaan bisa menutup jendela itu, dan
+           panel susulan fasilitator membaca daftar ini. */
+        if (!onActive) {
+          toRoom(room.id, { t: "carry", carry: sweepCarry(room), carryWin: room.carryWin || {}, spent: room.spent || {},
+            keyed: Object.keys(room.keys || {}) });
+        }
         markDirty(room.id);
+        markSnapshot();
+        break;
+      }
+
+      /* ---- sorotan pilihan dan sorot jawaban salah ----
+         `qid` + `idx` mengganti sorotan satu pertanyaan. `wrong` menyalakan atau
+         mematikan sorot jawaban salah. Tidak ada yang mengubah skor. */
+      case "hl": {
+        if (!byId || !canDrive(ws)) return;
+        const cur = hlOf(byId);
+        const next = { units: { ...(cur.units || {}) }, wrong: cur.wrong };
+        if (typeof m.wrong === "boolean") next.wrong = m.wrong;
+        /* satu baris unit: kunci `injectId::peran`, nyala atau mati */
+        if (typeof m.unit === "string" && m.unit.length < 200 && typeof m.on === "boolean") {
+          /* disimpan true atau false, supaya fasilitator juga bisa mematikan sorotan dari sheet */
+          next.units[m.unit] = m.on;
+        }
+        byId.hl = next;
+        toRoom(byId.id, { t: "hl", hl: next });
         markSnapshot();
         break;
       }
 
       case "showkey": {
         if (!byId || !canDrive(ws)) return;
+        stopAllCarry(byId);
         byId.state = { ...byId.state, keyShown: true };
-        toRoom(byId.id, { t: "state", ...byId.state });
+        /* Kunci yang sudah terdengar menutup jendela bawaan inject itu: tidak ada
+           susulan setelah jawabannya dibacakan. sendKey yang mencatat kuncinya,
+           jadi sweepCarry di bawahnya sudah melihat catatan itu. */
         sendKey(byId);
+        toRoom(byId.id, { t: "state", ...stateMsg(byId) });
+        markSnapshot();
+        break;
+      }
+
+      /* ---- fasilitator melempar inject lama ke proyektor, atau melepasnya ----
+
+         Hanya nomor injectnya yang disiarkan. Proyektor sudah memegang deck dan
+         roster, dan kunci inject lama hanya ada padanya kalau kunci itu memang
+         sudah pernah dibuka, jadi rekap tidak bisa dipakai membocorkan kunci
+         inject yang belum selesai. */
+      case "recap": {
+        if (!byId || !canDrive(ws)) return;
+        const id = m.injectId == null ? null : String(m.injectId);
+        const known = id != null && byId.deck.injects.some((i) => String(i.id) === id);
+        byId.recap = known ? id : null;
+        toRoom(byId.id, { t: "recap", injectId: byId.recap });
+        break;
+      }
+
+      /* ---- fasilitator membuka susulan untuk inject yang ditinggalkan ----
+
+         Seluruh ruangan kembali ke inject itu dengan sisa waktunya, dan unit yang
+         sudah menjawab terkunci lewat `catchup`: jawabannya tidak bisa diubah
+         lagi. Kalau kuncinya sudah pernah dibuka, susulan ditolak, karena
+         jawaban yang benar sudah terdengar di ruangan. */
+      case "catchup": {
+        if (!byId || !canDrive(ws)) return;
+        const id = String(m.injectId);
+        const idx = byId.deck.injects.findIndex((i) => String(i.id) === id);
+        const inj = byId.deck.injects[idx];
+        if (!inj) return;
+        if ((byId.keys || {})[id]) return send(ws, { t: "nocatchup", injectId: id, why: "key" });
+        if (leftOf(byId, id) <= 1500) return send(ws, { t: "nocatchup", injectId: id, why: "time" });
+        if (!owedBy(byId, inj).length) return send(ws, { t: "nocatchup", injectId: id, why: "done" });
+
+        byId.spent = byId.spent || {};
+        byId.carry = byId.carry || {};
+        delete byId.carry[id];
+        byId.ran = byId.ran || {};
+        byId.ran[id] = true;
+        /* Jam dimundurkan sebanyak waktu yang sudah terpakai, jadi hitungan di
+           semua perangkat langsung menunjukkan sisanya dan penilaian memakai
+           total waktu berpikir, bukan hanya bagian terakhirnya. */
+        byId.state = { activeIdx: idx, phase: "open", keyShown: false, catchup: true, win: nextWin(byId),
+          openedAt: nowOf(byId) - (byId.spent[id] || 0), phaseAt: nowOf(byId),
+          limit: longestLimit(byId, inj), elimit: essayLimitFor(byId, inj.id, null) };
+        toRoom(byId.id, { t: "state", ...stateMsg(byId) });
+        armReveal(byId);
+        markDirty(byId.id);
         markSnapshot();
         break;
       }

@@ -20,11 +20,13 @@ import React, { useState, useEffect, useMemo, useRef, useCallback } from "react"
 /* Bumping this version invalidates every stored session. A leftover
    session from an older build was the cause of the white screens. */
 const V = "v4";
-const BUILD = "b38";  // shown in the corner so you can confirm what is deployed
+const BUILD = "b48";  // shown in the corner so you can confirm what is deployed
 const K_HOST = `ttx:${V}:host`;
 const K_ME = `ttx:${V}:me`;
 const K_KEY = `ttx:${V}:key`;
 const K_NAME = `ttx:${V}:hostname`;
+/* Target jam baca dan jam diskusi milik fasilitator di perangkat ini. */
+const K_TGT = `ttx:${V}:phasetarget`;
 const K_THEME = "ttx:theme";
 
 const isHostRoute = () =>
@@ -46,6 +48,13 @@ const SHAPES = {
 const OPT_SHAPES = ["triangle", "diamond", "circle", "square"];
 const OPT_NAMES_ID = ["segitiga", "wajik", "bulat", "kotak"];
 const OPT_VAR = ["var(--oA)", "var(--oB)", "var(--oC)", "var(--oD)"];
+/* Sorotan unit: `hl.units` menandai baris unit tertentu di satu inject, kuncinya
+   `injectId::peran`. Tanda unit salah dinyalakan dengan tombol W. */
+const defaultHlClient = { units: {}, wrong: false };
+const unitKey = (injId, peran) => `${injId}::${peran}`;
+/* Unit yang disorot ditentukan dari kolom Sorot di Excel, tidak diubah saat acara. */
+const unitSorotOn = (hl, inj, peran) => (inj?.sorot || []).includes(peran);
+
 const optOf = (i) => {
   const k = ((i % 4) + 4) % 4;
   return { shape: OPT_SHAPES[k], name: OPT_NAMES_ID[k], c: OPT_VAR[k], ltr: String.fromCharCode(65 + i) };
@@ -55,6 +64,13 @@ const Glyph = ({ shape, size = 16 }) => (
     <path d={SHAPES[shape] || SHAPES.circle} />
   </svg>
 );
+
+/* Pilihan berbobot (pilih satu) memakai huruf A, B, C, D. Pilih semua yang sesuai
+   tetap memakai bentuk, jadi peserta langsung membedakan kedua jenis pertanyaan. */
+const plainChoice = (q) => !!q && q.type === "choice";
+const Mark = ({ plain, i, size = 16 }) => plain
+  ? <span className="ltr" style={{ width: size + 4, height: size + 4, fontSize: Math.round(size * 0.78) }}>{optOf(i).ltr}</span>
+  : <Glyph shape={optOf(i).shape} size={size} />;
 
 const UNIT_VARS = ["var(--u1)", "var(--u2)", "var(--u3)", "var(--u4)", "var(--u5)", "var(--u6)"];
 const SKIP_WORDS = /^(&|dan|and|of|the|de|dari)$/i;
@@ -173,11 +189,12 @@ function useLang() {
 /* Panduan menulis sheet. Tiap baris satu paragraf penuh, jadi terjemahannya
    boleh menyusun ulang kalimatnya sendiri. */
 const HELP_SHEET = [
-  "Satu baris per pertanyaan, berisi *Inject No.*, *Kondisi*, *Peran*, *Siklus*, *Pertanyaan* dan *Jawaban*. Kolom *Waktu* opsional, mengatur lama menjawab untuk inject itu dalam menit.",
+  "Satu baris per pertanyaan, berisi *Inject No.*, *Kondisi*, *Peran*, *Siklus*, *Pertanyaan* dan *Jawaban*. Kolom *Waktu* opsional, dalam menit. Angka pada baris pertama sebuah inject mengatur waktu inject itu; angka berbeda pada baris unit lain memberi unit tersebut jam sendiri.",
   "Untuk pilihan ganda, tulis tiap opsi di barisnya sendiri dalam sel Jawaban (`A. …` / `B. …`) dan beri tanda `*` di depan opsi yang benar. Beri tanda pada *dua opsi atau lebih* dan pertanyaan itu menjadi centang semua yang sesuai.",
   "Bintang juga bisa bertingkat kalau ada jawaban yang lebih tepat dan ada yang kurang tepat. `***` untuk yang terbaik, `**` untuk yang masih bisa diterima, `*` untuk yang lemah, tanpa bintang untuk yang salah. Poin dihitung sebanding dengan tingkat tertinggi di soal itu, jadi `3 2 1` dan `30 20 10` memberi hasil yang sama.",
   "Bobot juga bisa diatur manual dengan angka dalam kurung siku, di awal atau akhir baris: `[3] B. Verifikasi alert` atau `B. Verifikasi alert [3]`. Angka nol berarti pilihan itu tidak bernilai. Bobot manual menang atas bintang, dan angkanya tetap dihitung sebanding dengan angka tertinggi di soal itu.",
   "Kolom *Tipe* opsional menentukan langsung: `pg`, `checkbox` atau `esai`. Kosongkan, atau hilangkan kolomnya, dan bentuk sel Jawaban yang menentukan.",
+  "Kolom *Sorot* opsional menandai unit yang perlu dibahas di inject itu. Isi `ya` (atau `x`, `1`) di baris unit tersebut, dan judul unitnya disorot kuning saat diskusi. Saat diskusi, tombol `S` memindahkan layar ke unit yang disorot berikutnya.",
   "Sheet dua bahasa ditulis dalam sel yang sama. Bahasa Indonesia di atas, satu baris berisi `---` sebagai pemisah, bahasa Inggris di bawah. Berlaku untuk sel Kondisi, Pertanyaan dan Jawaban. Pada sel Jawaban, urutan opsi di blok kedua mengikuti blok pertama, dan bintang atau bobot cukup ditulis di blok pertama saja. Sheet yang hanya satu bahasa tidak perlu diubah.",
 ];
 
@@ -290,7 +307,13 @@ const AiNote = () => (
  * per connection and count in server time everywhere.
  * ---------------------------------------------------------------------- */
 let clockOffset = 0, bestRtt = Infinity;
-const serverNow = () => Date.now() + clockOffset;
+/* Saat fasilitator menjeda latihan, server membekukan waktunya di satu titik
+   dan mengirimkan titik itu. Pembekuannya dipasang di sini, di satu pintu yang
+   dipakai setiap penghitung di aplikasi ini, supaya tidak ada satu pun jam yang
+   luput dijeda hanya karena menghitung sendiri. */
+let pauseMark = 0;
+const setPauseMark = (v) => { pauseMark = Number(v) || 0; };
+const serverNow = () => pauseMark || Date.now() + clockOffset;
 function noteTimeSample(c, srv) {
   const now = Date.now(), rtt = now - c;
   if (rtt < 0 || rtt > 4000) return;
@@ -446,6 +469,14 @@ const HEADER_ALIASES = {
   windowesai: "ewindow", essaywindowminutes: "ewindow",
   tipe: "qtype", type: "qtype", jenis: "qtype", format: "qtype",
   tipesoal: "qtype", jenissoal: "qtype", questiontype: "qtype", answertype: "qtype",
+  sorot: "sorot", highlight: "sorot", sorotunit: "sorot", highlightunit: "sorot",
+  bahas: "sorot", perludibahas: "sorot", fokus: "sorot", focus: "sorot",
+};
+/* Kolom Sorot: isi apa saja (ya, x, 1, ✓) untuk menandai unit di baris itu sebagai
+   pembahasan utama inject tersebut. Kosong, "tidak", "no", "0", atau "-" = tidak disorot. */
+const isSorotCell = (v) => {
+  const k = String(v ?? "").trim().toLowerCase();
+  return !!k && !["0", "-", "tidak", "no", "n", "false", "bukan", "t"].includes(k);
 };
 
 /* An optional Tipe column decides the question type outright. Leave it blank, or
@@ -506,7 +537,10 @@ function splitLang(raw) {
 }
 
 const parseChoices = (raw) => String(raw || "").split(/\r?\n/).map((s) => s.trim()).filter(Boolean)
-  .map((s) => {
+  .map((s0) => {
+    /* `!` di depan opsi = sorot: opsi ini disorot di layar fasilitator dan proyektor */
+    const hl = /^!/.test(s0);
+    const s = hl ? s0.slice(1).trim() : s0;
     const lead = (s.match(/^\s*(\*+)/) || [null, ""])[1].length;
     const trail = (s.match(/(\*+)\s*$/) || [null, ""])[1].length;
     const flagged = /\(correct\)|\[x\]/i.test(s);
@@ -528,6 +562,7 @@ const parseChoices = (raw) => String(raw || "").split(/\r?\n/).map((s) => s.trim
       stars,
       wRaw,
       correct: stars > 0,
+      hl,
     };
   });
 
@@ -584,8 +619,14 @@ function buildModel(rows) {
       siklus: get(row, "siklus") || lastSiklus || "(no siklus)",
       window: get(row, "window") || lastWindow,
       ewindow: get(row, "ewindow") || lastEWindow,
+      /* Nilai yang benar benar tertulis di baris ini, tanpa warisan dari baris
+         sebelumnya. Inilah yang membedakan "unit ini punya jam sendiri" dari
+         "baris ini hanya meneruskan jam injectnya". */
+      windowOwn: get(row, "window"),
+      ewindowOwn: get(row, "ewindow"),
       question, answer: get(row, "answer"), roles: splitPeran(peranRaw),
       qtype: TYPE_ALIASES[normKey(get(row, "qtype"))] || "",
+      sorot: isSorotCell(get(row, "sorot")),
     });
   });
 
@@ -599,13 +640,14 @@ function buildModel(rows) {
     if (!byInject.has(r.inject)) {
       byInject.set(r.inject, { id: r.inject, siklus: r.siklus, window: r.window,
         ewindow: r.ewindow, seen: byInject.size, siklusAll: new Set(),
-        conditions: [], questions: [] });
+        conditions: [], questions: [], sorot: [] });
     }
     const inj = byInject.get(r.inject);
     if (r.siklus) inj.siklusAll.add(r.siklus);
     if (r.condition && !inj.conditions.includes(r.condition)) inj.conditions.push(r.condition);
     if (!inj.window && r.window) inj.window = r.window;
     if (!inj.ewindow && r.ewindow) inj.ewindow = r.ewindow;
+    if (r.sorot) r.roles.forEach((x) => { if (!inj.sorot.includes(x)) inj.sorot.push(x); });
     if (!r.question) return;
     /* The Tipe column wins; otherwise fall back to reading the Answer cell, and
        treat two or more starred options as a checkbox question. */
@@ -645,6 +687,8 @@ function buildModel(rows) {
       inj.questions.push({
         qid: `${r.inject}::${peran}::${r.srcRow}::${k}`,
         peran, text: qq.text, alt: qq.alt, answerRaw: r.answer, type, choices, weighted,
+        /* Dipakai sekali saat deck dimuat, untuk menurunkan jam per unit. */
+        windowOwn: r.windowOwn, ewindowOwn: r.ewindowOwn,
       });
     });
   });
@@ -740,14 +784,78 @@ function buildModel(rows) {
 }
 
 const SAMPLE = [
-  { "Inject No.": "1", Siklus: "Siklus 1 - Deteksi", Waktu: "2", Kondisi: "Pukul 02:14 WIB, tool monitoring SOC memunculkan lonjakan gagal autentikasi ke portal admin core banking. Sumbernya subnet internal yang dialokasikan untuk vendor pemeliharaan pihak ketiga. Analis on-call belum melakukan eskalasi.", Peran: "SOC, IT Operations", Tipe: "pg", Pertanyaan: "Apa tindakan pertama Anda dalam 15 menit ke depan?", Jawaban: "A. Menunggu alert kedua sebelum bertindak\n***B. Verifikasi alert, nonaktifkan akun vendor, beri tahu IR lead\n**C. Menelepon vendor dan menanyakan aktivitas mereka\n*D. Membuat tiket dan menyerahkan saat pergantian shift" },
-  { "Inject No.": "", Siklus: "", Kondisi: "", Peran: "Vendor Management", Tipe: "pg", Pertanyaan: "Apakah Anda punya kontak darurat vendor di luar jam kerja dan batas waktu notifikasi kontraktual?", Jawaban: "A. Tidak, harus menunggu jam kerja\n*B. Ya, keduanya ada di contract register dan bisa dihubungi sekarang\nC. Ada kontaknya, tapi tidak ada batas waktu yang disepakati" },
-  { "Inject No.": "2", Siklus: "Siklus 1 - Deteksi", Waktu: "1.5", Kondisi: "Tiga puluh menit kemudian akun vendor dikonfirmasi telah dikompromikan. Log menunjukkan akses berhasil ke database berisi dokumen identitas nasabah. Jumlah record yang tersentuh belum diketahui.", Peran: "Risk Management", Tipe: "pg", Pertanyaan: "Apakah ini sudah melewati ambang batas Anda untuk menyatakan insiden mayor?", Jawaban: "A. Belum, tunggu jumlah record final\n*B. Ya, nyatakan segera saat akses tidak sah ke data nasabah terkonfirmasi\nC. Eskalasikan ke CISO untuk keputusan\nD. Catat sebagai security event, bahas di forum mingguan" },
-  { "Inject No.": "", Siklus: "", Kondisi: "", Peran: "SOC", Tipe: "checkbox", Pertanyaan: "Bukti apa saja yang wajib diamankan sebelum host dibangun ulang? Centang semua yang sesuai.", Jawaban: "*A. Log autentikasi akun vendor\n*B. Memory image host yang terdampak\nC. Riwayat tiket helpdesk milik vendor\n*D. Log akses database pada periode tersebut\nE. Salinan kebijakan kata sandi perusahaan" },
-  { "Inject No.": "", Siklus: "", Kondisi: "", Peran: "Hukum & Kepatuhan", Tipe: "", Pertanyaan: "Jam notifikasi ke regulator mulai berjalan sejak kapan?", Jawaban: "*A. Sejak akses tidak sah ke data pribadi terkonfirmasi\nB. Sejak jumlah record final\nC. Sejak Direksi diberi penjelasan" },
-  { "Inject No.": "3", Siklus: "Siklus 2 - Respons", Waktu: "2", Kondisi: "Pukul 08:40 seorang jurnalis mengirim email ke Corporate Communications menanyakan konfirmasi kebocoran data dokumen identitas nasabah. Ia mengutip unggahan di sebuah forum kriminal dan meminta jawaban dalam dua jam.", Peran: "Corporate Communications, Hukum & Kepatuhan", Tipe: "pg", Pertanyaan: "Apa yang masuk dalam respons pertama?", Jawaban: "A. Penjelasan lengkap atas semua yang sudah diketahui\n*B. Holding statement yang sudah direview legal, dari satu juru bicara\nC. Tidak merespons sampai investigasi selesai" },
-  { "Inject No.": "", Siklus: "", Kondisi: "", Peran: "Corporate Communications", Tipe: "esai", Pertanyaan: "Tulis holding statement dua kalimat yang akan Anda kirim ke jurnalis tersebut.", Jawaban: "Mengakui adanya laporan, menyatakan investigasi sedang berjalan, tanpa mengonfirmasi angka apa pun, dan menyebut satu titik kontak resmi." },
-  { "Inject No.": "", Siklus: "", Kondisi: "", Peran: "Risk Management", Tipe: "", Pertanyaan: "Pihak mana saja yang harus diberi tahu dalam 24 jam pertama?", Jawaban: "*A. Direksi dan Komite Risiko\n*B. Regulator sesuai ketentuan yang berlaku\nC. Seluruh karyawan melalui email massal\n*D. Penyedia asuransi siber" },
+  /* Deck latihan. Isinya sengaja dibuat melewati setiap keadaan yang bisa
+     muncul saat latihan sungguhan, jadi fasilitator bisa mencobanya sendiri
+     tanpa menyiapkan sheet: jam per unit yang berbeda, unit yang jendelanya
+     habis lebih dulu lalu tertinggal, esai dengan jamnya sendiri, bobot
+     bertingkat lewat bintang maupun lewat kurung siku, inject yang memakai jam
+     bawaan, inject tanpa batas waktu, inject yang hanya menanyai satu unit,
+     dan satu inject dua bahasa untuk menguji tombol ID/EN. */
+
+  /* Inject 1. Dua unit berbagi satu pertanyaan berbobot, dan satu unit diberi
+     jam jauh lebih pendek lewat kolom Waktu di barisnya sendiri. Unit itulah
+     yang akan selesai atau kehabisan waktu lebih dulu, jadi di sinilah jendela
+     tertinggal dan baris tab dua inject di layar peserta ikut teruji. */
+  { "Inject No.": "1", Siklus: "Siklus 1 Deteksi", Waktu: "2",
+    Kondisi: "Pukul 02:14 WIB, tool monitoring SOC memunculkan lonjakan gagal autentikasi ke portal admin core banking. Sumbernya subnet internal yang dialokasikan untuk vendor pemeliharaan pihak ketiga. Analis on-call belum melakukan eskalasi.\n===\nAt 02:14 local time, SOC monitoring shows a spike of failed logins against the core banking admin portal. The source is an internal subnet assigned to a third party maintenance vendor. The on-call analyst has not escalated yet.",
+    Peran: "SOC, IT Operations", Tipe: "pg",
+    Pertanyaan: "Apa tindakan pertama Anda dalam 15 menit ke depan?\n===\nWhat is your first action in the next 15 minutes?",
+    Jawaban: "A. Menunggu alert kedua sebelum bertindak\n***B. Verifikasi alert, nonaktifkan akun vendor, beri tahu IR lead\n**C. Menelepon vendor dan menanyakan aktivitas mereka\n*D. Membuat tiket dan menyerahkan saat pergantian shift\n===\nA. Wait for a second alert before acting\nB. Verify the alert, disable the vendor account, tell the IR lead\nC. Call the vendor and ask about their activity\nD. Raise a ticket and hand it over at shift change" },
+  { "Inject No.": "", Siklus: "", Kondisi: "", Peran: "Vendor Management", Tipe: "pg", Waktu: "0.5", Sorot: "ya",
+    Pertanyaan: "Apakah Anda punya kontak darurat vendor di luar jam kerja dan batas waktu notifikasi kontraktual?\n===\nDo you have an out of hours vendor contact and a contractual notification deadline?",
+    Jawaban: "A. Tidak, harus menunggu jam kerja\n*B. Ya, keduanya ada di contract register dan bisa dihubungi sekarang\nC. Ada kontaknya, tapi tidak ada batas waktu yang disepakati\n===\nA. No, we must wait for office hours\nB. Yes, both sit in the contract register and can be reached now\nC. We have the contact, but no agreed deadline" },
+
+  /* Inject 2. Bobot ditulis dua cara sekaligus: bintang pada pertanyaan pertama
+     dan kurung siku pada pertanyaan centang, supaya keduanya terbaca di satu
+     latihan. Satu baris sengaja dibiarkan tanpa kolom Tipe, jadi bentuk sel
+     Jawaban yang menentukan jenisnya, seperti sheet lama sebelum kolom itu ada. */
+  { "Inject No.": "2", Siklus: "Siklus 1 Deteksi", Waktu: "1.5",
+    Kondisi: "Tiga puluh menit kemudian akun vendor dikonfirmasi telah dikompromikan. Log menunjukkan akses berhasil ke database berisi dokumen identitas nasabah. Jumlah record yang tersentuh belum diketahui.",
+    Peran: "Risk Management", Tipe: "pg",
+    Pertanyaan: "Apakah ini sudah melewati ambang batas Anda untuk menyatakan insiden mayor?",
+    Jawaban: "A. Belum, tunggu jumlah record final\n*B. Ya, nyatakan segera saat akses tidak sah ke data nasabah terkonfirmasi\nC. Eskalasikan ke CISO untuk keputusan\nD. Catat sebagai security event, bahas di forum mingguan" },
+  { "Inject No.": "", Siklus: "", Kondisi: "", Peran: "SOC", Tipe: "checkbox",
+    Pertanyaan: "Bukti apa saja yang wajib diamankan sebelum host dibangun ulang? Centang semua yang sesuai.",
+    Jawaban: "*A. Log autentikasi akun vendor\n*B. Memory image host yang terdampak\nC. Riwayat tiket helpdesk milik vendor\n*D. Log akses database pada periode tersebut\nE. Salinan kebijakan kata sandi perusahaan" },
+  { "Inject No.": "", Siklus: "", Kondisi: "", Peran: "Hukum & Kepatuhan", Tipe: "",
+    Pertanyaan: "Jam notifikasi ke regulator mulai berjalan sejak kapan?",
+    Jawaban: "*A. Sejak akses tidak sah ke data pribadi terkonfirmasi\nB. Sejak jumlah record final\nC. Sejak Direksi diberi penjelasan" },
+
+  /* Inject 3. Esai dengan jamnya sendiri lewat kolom Waktu Esai. Unit yang
+     hanya mendapat pertanyaan pilihan selesai lebih dulu lalu menunggu, dan
+     layar fasilitator menampilkan dua cincin sekaligus. */
+  { "Inject No.": "3", Siklus: "Siklus 2 Respons", Waktu: "2", "Waktu Esai": "4",
+    Kondisi: "Pukul 08:40 seorang jurnalis mengirim email ke Corporate Communications menanyakan konfirmasi kebocoran data dokumen identitas nasabah. Ia mengutip unggahan di sebuah forum kriminal dan meminta jawaban dalam dua jam.",
+    Peran: "Corporate Communications, Hukum & Kepatuhan", Tipe: "pg",
+    Pertanyaan: "Apa yang masuk dalam respons pertama?",
+    Jawaban: "A. Penjelasan lengkap atas semua yang sudah diketahui\n*B. Holding statement yang sudah direview legal, dari satu juru bicara\nC. Tidak merespons sampai investigasi selesai" },
+  { "Inject No.": "", Siklus: "", Kondisi: "", Peran: "Corporate Communications", Tipe: "esai",
+    Pertanyaan: "Tulis holding statement dua kalimat yang akan Anda kirim ke jurnalis tersebut.",
+    Jawaban: "Mengakui adanya laporan, menyatakan investigasi sedang berjalan, tanpa mengonfirmasi angka apa pun, dan menyebut satu titik kontak resmi." },
+  { "Inject No.": "", Siklus: "", Kondisi: "", Peran: "Risk Management", Tipe: "",
+    Pertanyaan: "Pihak mana saja yang harus diberi tahu dalam 24 jam pertama?",
+    Jawaban: "*A. Direksi dan Komite Risiko\n*B. Regulator sesuai ketentuan yang berlaku\nC. Seluruh karyawan melalui email massal\n*D. Penyedia asuransi siber" },
+
+  /* Inject 4. Tanpa kolom Waktu sama sekali, jadi ia memakai jam bawaan yang
+     disetel di Pengaturan. Hanya satu unit yang ditanya, untuk menguji inject
+     yang tidak melibatkan seluruh ruangan. Bobotnya ditulis dengan kurung siku,
+     cara kedua selain bintang, dan hanya berlaku untuk pilihan tunggal. */
+  { "Inject No.": "4", Siklus: "Siklus 2 Respons",
+    Kondisi: "Siang hari, tim forensik meminta satu host produksi dibekukan untuk diambil image-nya. Layanan di host itu masih melayani nasabah.",
+    Peran: "IT Operations", Tipe: "pg",
+    Pertanyaan: "Apa yang Anda lakukan terhadap permintaan itu?",
+    Jawaban: "A. Menolak sampai jam layanan berakhir [0]\nB. Menyiapkan failover dulu, lalu bekukan host dan ambil image [3]\nC. Membekukan host sekarang juga tanpa failover [1]" },
+
+  /* Inject 5. Waktu nol berarti tanpa batas: jamnya tidak pernah mencapai nol,
+     jadi pilihan "Buka jawaban hanya setelah waktu habis" tidak boleh menahan
+     tombolnya di sini. Seluruh unit ditanya sekaligus, untuk menguji papan
+     peringkat dan rekap di akhir. */
+  { "Inject No.": "5", Siklus: "Siklus 3 Pemulihan", Waktu: "0",
+    Kondisi: "Tiga hari kemudian, sesi pembelajaran digelar. Insiden sudah ditutup dan layanan pulih sepenuhnya.",
+    Peran: "SOC, IT Operations, Vendor Management, Risk Management, Hukum & Kepatuhan, Corporate Communications",
+    Tipe: "checkbox",
+    Pertanyaan: "Mana yang pantas masuk daftar perbaikan wajib? Centang semua yang sesuai.",
+    Jawaban: "*A. Akses vendor dibatasi waktu dan ditinjau berkala\nB. Menambah jumlah dashboard pemantauan\n*C. Latihan notifikasi regulator secara berkala\n*D. Kontak darurat vendor diuji dua kali setahun" },
 ];
 
 /* ------------------------- crash containment ------------------------- */
@@ -828,6 +936,26 @@ function Ring({ openedAt, limit, size = "s72", cap }) {
   );
 }
 
+/* Hitung mundur kecil di baris tiap unit. Jamnya sendiri, supaya perubahan
+   tiap detik hanya merender ulang angka itu, bukan seluruh layar fasilitator. */
+function UnitClock({ openedAt, limit }) {
+  const [left, setLeft] = useState(limit);
+  useEffect(() => {
+    if (!limit) return undefined;
+    const tick = () => setLeft(Math.max(0, limit - (serverNow() - (openedAt || serverNow())) / 1000));
+    tick();
+    const iv = setInterval(tick, 500);
+    return () => clearInterval(iv);
+  }, [openedAt, limit]);
+  if (!limit) return <span className="tclock mono none">{t("tanpa batas")}</span>;
+  const sisa = Math.ceil(left);
+  return (
+    <span className={`tclock mono ${sisa <= 0 ? "done" : sisa <= 10 ? "urgent" : ""}`}>
+      {fmt(sisa)}
+    </span>
+  );
+}
+
 const Crest = ({ peran, idx, size }) => (
   <span className="crest" style={{
     background: UNIT_VARS[(idx < 0 ? 0 : idx) % 6],
@@ -835,7 +963,7 @@ const Crest = ({ peran, idx, size }) => (
   }}>{monogram(peran)}</span>
 );
 
-function Bar({ left, right, onExit, exitLabel, conn, theme = true }) {
+function Bar({ left, right, onExit, exitLabel, conn, theme = true, srv }) {
   return (
     <header className="bar striped">
       <div className="brand"><BrandLogo />{left}</div>
@@ -846,7 +974,12 @@ function Bar({ left, right, onExit, exitLabel, conn, theme = true }) {
             antarmukanya sendiri bisa diganti ke Inggris walau soalnya tidak. */}
         <LangToggle />
         {theme && <ThemeToggle />}
-        <span className="build">{BUILD}</span>
+        {/* Kalau versi server berbeda dari versi tampilan, itu disebut di sini.
+            Separuh fitur susulan ada di server, jadi perbedaan ini harus terlihat. */}
+        <span className={`build ${srv && srv !== BUILD ? "mismatch" : ""}`}
+          title={srv && srv !== BUILD ? t("Versi server berbeda dari versi tampilan") : ""}>
+          {BUILD}{srv && srv !== BUILD ? tf(" · server {0}", srv) : ""}
+        </span>
         {onExit && <button className="btn quiet" onClick={onExit}>{exitLabel || t("Keluar")}</button>}
       </div>
     </header>
@@ -901,10 +1034,44 @@ function Host({ onExit }) {
   const [settings, setSettings] = useState({
     mode: "auto", timeLimit: 60, essayLimit: 300, essayGrace: 60, points: 1000,
     speedBonus: true, autoReveal: true, showNames: true, showUnits: true, leaderboard: true,
+    /* Menahan tombol Buka jawaban selama jam menjawab masih berisi sisa.
+       Mati secara bawaan: saat latihan sungguhan fasilitator kadang memang perlu
+       menutup lebih awal, dan untuk itu sudah ada peringatan. */
+    lockReveal: false,
   });
   const [times, setTimes] = useState({});
   const [etimes, setEtimes] = useState({});     // jendela esai per inject
+  /* Jendela per unit pada satu inject, berkunci "injectId::peran". Hanya berisi
+     unit yang memang sengaja dibedakan dari jam injectnya. */
+  const [utimes, setUtimes] = useState({});
+  const [uetimes, setUetimes] = useState({});
   const [ran, setRan] = useState([]);           // inject yang pernah dibuka
+  const [hl, setHl] = useState(defaultHlClient); // sorot unit dan sorot unit yang salah
+  const jumpWrong = useRef(false);
+  /* Posisi terakhir tombol S (unit disorot) dan W (unit salah) di inject ini. */
+  const sorotIdx = useRef(-1);
+  const wrongIdx = useRef(-1);
+  /* Pindah ke unit berikutnya yang punya tanda `cls`, berputar ke awal setelah
+     yang terakhir. Unit tujuannya berkedip sebentar supaya mata langsung ke sana. */
+  const goToUnit = (cls, ref) => {
+    const els = [...document.querySelectorAll(`.rolerule.${cls}`)];
+    if (!els.length) return 0;
+    ref.current = (ref.current + 1) % els.length;
+    const g = els[ref.current].closest(".rolegroup");
+    if (g) {
+      g.scrollIntoView({ behavior: "smooth", block: "start" });
+      document.querySelectorAll(".rolegroup.flash").forEach((x) => x.classList.remove("flash"));
+      void g.offsetWidth; g.classList.add("flash");
+    }
+    return els.length;
+  };
+  /* Menyalakan sorot salah langsung membawa layar ke unit salah yang pertama. */
+  useEffect(() => {
+    if (!hl.wrong || !jumpWrong.current) return;
+    jumpWrong.current = false;
+    wrongIdx.current = -1;
+    requestAnimationFrame(() => goToUnit("wrongunit", wrongIdx));
+  }, [hl.wrong]);
   const [model, setModel] = useState(null);
   const [warnings, setWarnings] = useState([]);
   const [fileName, setFileName] = useState("");
@@ -917,7 +1084,17 @@ function Host({ onExit }) {
   const [notes, setNotes] = useState({});
   const [revealKey, setRevealKey] = useState({});
   const [roomOpen, setRoomOpen] = useState(false);
-  const [confirmNext, setConfirmNext] = useState(false);
+  /* Satu pertanyaan untuk semua jalan keluar dari fase menjawab: pindah inject,
+     menutup waktu menjawab, atau melompat lewat daftar di kiri. */
+  const [ask, setAsk] = useState(null);
+  /* Titik waktu saat latihan dijeda, nol kalau sedang berjalan. Datang dari
+     server, jadi semua perangkat membeku di titik yang sama. */
+  const [paused, setPaused] = useState(0);
+  /* Titik mulai fase yang sedang berjalan, dari server, untuk jam baca dan jam
+     diskusi. Targetnya disimpan di perangkat ini saja. */
+  const [phaseAt, setPhaseAt] = useState(0);
+  const [tgt, setTgt] = useState(() => lsGet(K_TGT) || { briefing: 0, revealed: 0 });
+  const setTarget = (ph, v) => setTgt((m) => { const n = { ...m, [ph]: v }; lsSet(K_TGT, n); return n; });
   const echo = useRef("");
   const [booted, setBooted] = useState(false);
   const [keyRequired, setKeyRequired] = useState(false);
@@ -936,6 +1113,23 @@ function Host({ onExit }) {
   /* onMsg dibuat sekali, jadi ia membaca layar lewat ref, bukan lewat state. */
   const screenRef = useRef("setup");
   const [teamOpen, setTeamOpen] = useState(false);
+  const [recapOpen, setRecapOpen] = useState(false);
+  /* Inject lama yang sedang tampil di proyektor, dipegang server supaya
+     fasilitator kedua melihat keadaan yang sama. */
+  const [recapId, setRecapId] = useState(null);
+  /* Inject yang ditinggalkan sementara masih ada unit yang berutang jawaban.
+     `carry` memegang jam aslinya, `spent` memegang waktu yang sudah terpakai,
+     dan keduanya datang dari server supaya fasilitator kedua melihat hal yang
+     sama. `catchup` menandai bahwa yang sedang berjalan adalah susulan. */
+  const [carry, setCarry] = useState({});
+  const [spent, setSpent] = useState({});
+  const [catchup, setCatchup] = useState(false);
+  const [keyed, setKeyed] = useState([]);          // inject yang kuncinya sudah dibacakan
+  /* Versi server. "lama" berarti server belum mengirimkannya sama sekali. */
+  const [sbuild, setSbuild] = useState("");
+  const [susulOpen, setSusulOpen] = useState(false);
+  const [susulAsk, setSusulAsk] = useState(null);   // inject yang menunggu konfirmasi
+  const [susulErr, setSusulErr] = useState("");
   const fileRef = useRef(null);
 
   /* Apa yang boleh dilakukan peran ini. Pemilik dan kendali penuh menjalankan
@@ -952,12 +1146,19 @@ function Host({ onExit }) {
     if (m.t === "hosted") {
       setRoomId(m.roomId); setCodes(m.codes); setSettings(m.settings); setTimes(m.times || {});
       setEtimes(m.etimes || {});
+      setUtimes(m.utimes || {}); setUetimes(m.uetimes || {});
       if (m.ran) setRan(m.ran);
+      setRecapId(m.recap ?? null);
       setRole(m.role || "owner");
+      setHl(m.hl || defaultHlClient);
       if (m.ownerKey) setOwnerKey(m.ownerKey);
       setHostCodes(m.hostCodes || {});
       setActiveIdx(m.state.activeIdx); setPhase(m.state.phase);
-      setKeyShown(!!m.state.keyShown);
+      setKeyShown(!!m.state.keyShown); setCatchup(!!m.state.catchup);
+      setCarry(m.carry || {}); setSpent(m.spent || {}); setKeyed(m.keyed || []);
+      setSbuild(m.sbuild || "lama");
+      setPaused(m.paused || 0); setPauseMark(m.paused || 0);
+      setPhaseAt(m.state.phaseAt || 0);
       setOpenedAt(m.state.openedAt); setScreen("run");
     } else if (m.t === "cohosted") {
       /* Simpan kodenya. Tanpa ini, sambung ulang jatuh ke jalur rehost, ditolak
@@ -966,12 +1167,21 @@ function Host({ onExit }) {
       /* Fasilitator tambahan tidak memuat sheet apa pun: decknya datang dari server. */
       setRoomId(m.roomId); setModel(m.deck); setCodes(m.codes || {});
       setSettings(m.settings); setTimes(m.times || {}); setEtimes(m.etimes || {});
-      setRole(m.role || "viewer"); setOwnerKey("");
+      setUtimes(m.utimes || {}); setUetimes(m.uetimes || {});
+      setRole(m.role || "viewer"); setOwnerKey(""); setHl(m.hl || defaultHlClient);
       if (m.ran) setRan(m.ran);
+      setRecapId(m.recap ?? null);
       setActiveIdx(m.state.activeIdx); setPhase(m.state.phase);
       setKeyShown(!!m.state.keyShown); setOpenedAt(m.state.openedAt);
+      setCatchup(!!m.state.catchup); setCarry(m.carry || {}); setSpent(m.spent || {});
+      setKeyed(m.keyed || Object.keys(m.keys || {}));
+      setPaused(m.paused || 0); setPauseMark(m.paused || 0);
+      setPhaseAt(m.state.phaseAt || 0);
+      setSbuild(m.sbuild || "lama");
       setJoinErr(""); setScreen("run");
-    } else if (m.t === "hostcodes") setHostCodes(m.hostCodes || {});
+    } else if (m.t === "recap") setRecapId(m.injectId ?? null);
+    else if (m.t === "hostcodes") setHostCodes(m.hostCodes || {});
+    else if (m.t === "hl") setHl(m.hl || defaultHlClient);
     else if (m.t === "hosts") setHosts(m.hosts || []);
     else if (m.t === "nosuchhost") {
       setJoinErr("Kode fasilitator itu tidak dikenali.");
@@ -987,10 +1197,28 @@ function Host({ onExit }) {
       setActiveIdx(m.activeIdx);
       setPhase(m.phase);
       setKeyShown(!!m.keyShown);
+      setCatchup(!!m.catchup);
+      if (m.carry) setCarry(m.carry);
+      if (m.spent) setSpent(m.spent);
+      if (m.keyed) setKeyed(m.keyed);
+      setPaused(m.paused || 0); setPauseMark(m.paused || 0);
+      if (m.phaseAt) setPhaseAt(m.phaseAt);
       if (m.openedAt) setOpenedAt(m.openedAt);
-    } else if (m.t === "roster") setPeople(m.people || []);
+    } else if (m.t === "carry") {
+      setCarry(m.carry || {}); setSpent(m.spent || {});
+      if (m.keyed) setKeyed(m.keyed);
+    }
+    else if (m.t === "nocatchup") {
+      setSusulAsk(null);
+      setSusulErr(m.why === "key" ? "Kunci inject itu sudah dibuka, jadi susulan tidak bisa dijalankan lagi."
+        : m.why === "done" ? "Semua unit sudah menjawab inject itu."
+        : "Waktu inject itu sudah habis terpakai.");
+    }
+    else if (m.t === "roster") setPeople(m.people || []);
     else if (m.t === "settings") {
       setSettings(m.settings);
+      if (m.utimes) setUtimes(m.utimes);
+      if (m.uetimes) setUetimes(m.uetimes);
       if (m.times) setTimes(m.times);
       if (m.etimes) setEtimes(m.etimes);
     }
@@ -1061,6 +1289,23 @@ function Host({ onExit }) {
     setDraftCodes(Object.fromEntries(built.roles.map((r) => [r, rand(4)])));
     setTimes(Object.fromEntries(built.injects.map((i) => [i.id, i.window ? String(Math.round(Number(i.window) * 60)) : ""])));
     setEtimes(Object.fromEntries(built.injects.map((i) => [i.id, i.ewindow ? String(Math.round(Number(i.ewindow) * 60)) : ""])));
+    /* Jam per unit diturunkan dari kolom Waktu yang ditulis pada baris unit itu
+       sendiri. Baris yang kosong mewarisi jam injectnya dan tidak menghasilkan
+       apa apa di sini, begitu pula baris yang angkanya sama dengan injectnya.
+       Jadi yang tercatat hanya unit yang memang sengaja dibedakan. */
+    const mins = (v) => String(Math.round(Number(v) * 60));
+    const u = {}, ue = {};
+    built.injects.forEach((i) => {
+      (i.questions || []).forEach((q) => {
+        if (q.windowOwn && (!i.window || Number(q.windowOwn) !== Number(i.window))) {
+          u[`${i.id}::${q.peran}`] = mins(q.windowOwn);
+        }
+        if (q.ewindowOwn && (!i.ewindow || Number(q.ewindowOwn) !== Number(i.ewindow))) {
+          ue[`${i.id}::${q.peran}`] = mins(q.ewindowOwn);
+        }
+      });
+    });
+    setUtimes(u); setUetimes(ue);
     setNotes({}); setActiveIdx(0); setPhase("lobby");
     setScreen("config");
   }
@@ -1081,43 +1326,143 @@ function Host({ onExit }) {
     if (keyIn) lsSet(K_KEY, keyIn);
     if (hostName) lsSet(K_NAME, hostName);
     send({ t: "host", deck: model, settings, codes: draftCodes, times, etimes,
-      key: keyIn, hostName });
+      utimes, uetimes, key: keyIn, hostName });
   };
 
   const setInjectTime = (id, v) => {
     setTimes((m) => ({ ...m, [id]: v }));
     if (roomId) send({ t: "settings", roomId, times: { [id]: v } });
   };
+  /* Jam satu unit pada satu inject. Nilai kosong berarti unit itu kembali
+     mengikuti jam injectnya, bukan berarti tanpa batas. */
+  const setUnitTime = (id, peran, v) => {
+    const k = `${id}::${peran}`;
+    setUtimes((m) => ({ ...m, [k]: v }));
+    if (roomId) send({ t: "settings", roomId, utimes: { [k]: v } });
+  };
+  const setUnitETime = (id, peran, v) => {
+    const k = `${id}::${peran}`;
+    setUetimes((m) => ({ ...m, [k]: v }));
+    if (roomId) send({ t: "settings", roomId, uetimes: { [k]: v } });
+  };
   const setInjectETime = (id, v) => {
     setEtimes((m) => ({ ...m, [id]: v }));
     if (roomId) send({ t: "settings", roomId, etimes: { [id]: v } });
   };
-  const limitOf = (id) => {
-    const v = times[id];
-    return v === "" || v == null ? settings.timeLimit : Number(v);
+  const num = (v) => (v === "" || v == null ? null : Number(v));
+  const limitOf = (id, peran) => {
+    const u = peran == null ? null : num(utimes[`${id}::${peran}`]);
+    if (u != null) return u;
+    const i = num(times[id]);
+    return i == null ? settings.timeLimit : i;
   };
   /* Esai memakai jendelanya sendiri: override inject, lalu default esai, lalu
      jendela biasa. Dibaca sama persis seperti di server. */
-  const elimitOf = (id) => {
-    const v = etimes[id];
-    const base = v !== "" && v != null ? Number(v)
+  const elimitOf = (id, peran) => {
+    const u = peran == null ? null : num(uetimes[`${id}::${peran}`]);
+    const i = u != null ? u : num(etimes[id]);
+    const base = i != null ? i
       : settings.essayLimit === "" || settings.essayLimit == null
-        ? limitOf(id) : Number(settings.essayLimit);
+        ? limitOf(id, peran) : Number(settings.essayLimit);
     return base ? base + (Number(settings.essayGrace) || 0) : base;
   };
   const hasEssay = (inj) => (inj?.questions || []).some((q) => q.type === "open");
   /* Inject selesai ketika pertanyaan paling lambat selesai. */
+  /* Dengan jam per unit, "paling lambat" dihitung dari tiap pertanyaan, bukan
+     dari satu angka milik inject. Dibaca sama persis seperti di server. */
   const longestOf = (inj) => {
-    const a = limitOf(inj?.id);
-    if (!hasEssay(inj)) return a;
-    const b = elimitOf(inj?.id);
-    return !a || !b ? 0 : Math.max(a, b);
+    const qs = inj?.questions || [];
+    if (!qs.length) return limitOf(inj?.id, null);
+    let max = 0;
+    for (const q of qs) {
+      const v = q.type === "open" ? elimitOf(inj.id, q.peran) : limitOf(inj.id, q.peran);
+      if (!v) return 0;
+      if (v > max) max = v;
+    }
+    return max;
   };
-  /* Tombol jaga jaga: menambah menit ke jendela yang sedang berjalan. */
+  /* Jendela terpanjang untuk tiap jenis pertanyaan pada satu inject. Dua
+     cincin di layar fasilitator memakainya, supaya cincin tidak habis lebih
+     dulu daripada unit yang memang diberi waktu lebih panjang. */
+  const maxOf = (inj, essay) => {
+    const qs = (inj?.questions || []).filter((q) => (q.type === "open") === !!essay);
+    if (!qs.length) return essay ? elimitOf(inj?.id, null) : limitOf(inj?.id, null);
+    let max = 0;
+    for (const q of qs) {
+      const v = essay ? elimitOf(inj.id, q.peran) : limitOf(inj.id, q.peran);
+      if (!v) return 0;
+      if (v > max) max = v;
+    }
+    return max;
+  };
+
+  /* Menambah waktu untuk satu unit saja, dari baris unit itu sendiri. Unit yang
+     belum punya jam sendiri mendapatkannya di sini, jadi tambahan ini tidak
+     merembet ke unit lain yang sudah selesai. */
+  const addUnitTime = (peran, secs) => {
+    const inj = model?.injects[activeIdx];
+    if (!inj) return;
+    const qs = (inj.questions || []).filter((q) => q.peran === peran);
+    const grace = Number(settings.essayGrace) || 0;
+    if (qs.some((q) => q.type !== "open")) {
+      setUnitTime(inj.id, peran, String(Math.max(0, limitOf(inj.id, peran) + secs)));
+    }
+    if (qs.some((q) => q.type === "open")) {
+      setUnitETime(inj.id, peran,
+        String(Math.max(0, elimitOf(inj.id, peran) - grace + secs)));
+    }
+  };
+
+  /* Sisa waktu satu unit pada inject yang sedang berjalan, dalam detik. Nol di
+     jendelanya berarti tanpa batas, dan itu dilaporkan sebagai null. */
+  const leftOfUnit = (peran) => {
+    const inj = model?.injects[activeIdx];
+    if (!inj) return null;
+    const qs = (inj.questions || []).filter((q) => q.peran === peran);
+    const lims = [];
+    if (qs.some((q) => q.type !== "open")) lims.push(limitOf(inj.id, peran));
+    if (qs.some((q) => q.type === "open")) lims.push(elimitOf(inj.id, peran));
+    if (!lims.length || lims.some((v) => !v)) return null;
+    const el = Math.max(0, (serverNow() - (openedAt || serverNow())) / 1000);
+    return Math.max(0, Math.round(Math.max(...lims) - el));
+  };
+
+  /* Menetapkan sisa waktu satu unit saat inject sedang berjalan.
+
+     Yang diketik fasilitator adalah sisa, bukan panjang jendela sejak dibuka.
+     Di tengah latihan yang dipikirkan adalah "unit ini butuh dua menit lagi",
+     bukan "jendelanya harus sembilan menit terhitung sejak tadi". Jadi angkanya
+     dijumlahkan dengan waktu yang sudah berjalan sebelum disimpan. */
+  const setUnitLeft = (peran, secs) => {
+    const inj = model?.injects[activeIdx];
+    if (!inj) return;
+    const qs = (inj.questions || []).filter((q) => q.peran === peran);
+    const el = Math.max(0, Math.round((serverNow() - (openedAt || serverNow())) / 1000));
+    const grace = Number(settings.essayGrace) || 0;
+    if (qs.some((q) => q.type !== "open")) {
+      setUnitTime(inj.id, peran, String(Math.max(0, el + secs)));
+    }
+    if (qs.some((q) => q.type === "open")) {
+      setUnitETime(inj.id, peran, String(Math.max(0, el + secs - grace)));
+    }
+  };
+
+  /* Tombol jaga jaga: menambah menit ke jendela yang sedang berjalan.
+
+     Jam inject dan setiap jam per unit pada inject itu ikut bertambah, karena
+     yang dimaksud fasilitator saat menekannya adalah "semua dapat tambahan
+     sekian menit", bukan "unit tanpa pengecualian saja". */
   const addTime = (id, secs, essay) => {
-    const cur = essay ? elimitOf(id) : limitOf(id);
-    const next = String(Math.max(0, Math.round(cur + secs)));
-    if (essay) setInjectETime(id, next); else setInjectTime(id, next);
+    const bump = (v) => String(Math.max(0, Math.round(Number(v) + secs)));
+    if (essay) setInjectETime(id, bump(elimitOf(id, null) - (Number(settings.essayGrace) || 0)));
+    else setInjectTime(id, bump(limitOf(id, null)));
+    const map = essay ? uetimes : utimes;
+    const pre = `${id}::`;
+    for (const [k, v] of Object.entries(map)) {
+      if (!k.startsWith(pre) || v === "" || v == null) continue;
+      const peran = k.slice(pre.length);
+      if (essay) setUnitETime(id, peran, bump(v)); else setUnitTime(id, peran, bump(v));
+    }
   };
 
   const patchSettings = (patch) => {
@@ -1138,6 +1483,57 @@ function Host({ onExit }) {
     return tf("Unit {0}", i < 0 ? "?" : String.fromCharCode(65 + i));
   };
   const seatOf = (peran) => people.find((p) => p.peran === peran);
+
+  /* ---- siapa yang masih berutang jawaban ----------------------------------
+
+     Dihitung dengan urutan yang sama seperti server, dan hanya untuk unit yang
+     kursinya memang terisi, supaya peringatan di sini tidak menyebut unit yang
+     belum pernah masuk sementara server menganggapnya tidak berutang.
+
+     Letaknya sengaja di atas tombol dan pintasan papan ketik, karena keduanya
+     membacanya sebelum menutup jendela menjawab. */
+  const owedOn = (inj) => (!inj ? [] : people
+    .filter((p) => (inj.questions || []).some((q) => q.peran === p.peran && !p.answers?.[q.qid]))
+    .map((p) => p.peran));
+  /* Sisa detik sebuah inject yang sudah ditinggalkan. null berarti jendelanya
+     tidak pernah menutup sendiri. */
+  const leftSec = (inj) => {
+    const lim = longestOf(inj) * 1000;
+    if (!lim) return null;
+    return Math.max(0, Math.round((lim - (Number(spent[inj?.id]) || 0)) / 1000));
+  };
+  /* Sisa detik inject yang sedang berjalan, dihitung dari jamnya sendiri karena
+     waktu terpakai baru dicatat saat inject itu ditinggalkan. */
+  const leftNowSec = () => {
+    const lim = longestOf(inject) * 1000;
+    if (!lim) return null;
+    const run = Math.max(0, serverNow() - (openedAt || serverNow()));
+    return Math.max(0, Math.round((lim - run) / 1000));
+  };
+  const owedNow = phase === "open" ? owedOn(inject) : [];
+  /* Tombol Buka jawaban ditahan selama jam menjawab masih berisi sisa, kalau
+     pengaturannya memang meminta begitu. Inject tanpa batas waktu tidak pernah
+     ditahan, karena jamnya tidak akan pernah mencapai nol.
+
+     Nilainya dititipkan juga ke sebuah ref, karena pintasan papan ketik dibuat
+     sekali lewat useCallback dan tidak ikut dirender ulang tiap detik. Tanpa
+     itu, menahan tombolnya tidak ada artinya: Spasi dan R tetap membukanya. */
+  const lockRef = useRef(false);
+  const revealLocked = !!settings.lockReveal && phase === "open"
+    && settings.mode === "auto" && (leftNowSec() ?? 0) > 0;
+  lockRef.current = revealLocked;
+  /* Pintasan papan ketik dibuat sekali lewat useCallback, jadi daftar ini
+     dibaca lewat ref, bukan lewat tangkapan render. */
+  const owedRef = useRef([]);
+  owedRef.current = owedNow;
+  /* Inject yang masih bisa disusulkan: ada unit yang berutang, kuncinya belum
+     dibuka, dan waktunya belum habis. Yang sedang berjalan tidak ikut. */
+  const susulList = (model?.injects || [])
+    .map((inj, idx) => ({ inj, idx, owed: owedOn(inj), left: leftSec(inj) }))
+    .filter((x) => x.idx !== activeIdx && x.owed.length > 0
+      && !keyed.includes(String(x.inj.id))
+      && (Number(spent[x.inj.id]) || 0) > 0 && (x.left === null || x.left > 1));
+
   const openProjector = useCallback(() => {
     if (roomId) window.open(`/screen#${roomId}`, "_blank", "noopener");
   }, [roomId]);
@@ -1145,21 +1541,54 @@ function Host({ onExit }) {
   /* ---- keyboard: the room is watching, don't hunt for buttons ---- */
   const goNext = useCallback(() => {
     if (!model) return;
-    setConfirmNext(false); echo.current = "";
+    setAsk(null); echo.current = "";
     setActiveIdx((i) => Math.min(model.injects.length - 1, i + 1));
     setPhase("briefing");
   }, [model]);
   const goPrev = useCallback(() => {
-    setConfirmNext(false); echo.current = "";
+    setAsk(null); echo.current = "";
     setActiveIdx((i) => Math.max(0, i - 1));
     setPhase("briefing");
   }, []);
+  const doReveal = () => { echo.current = ""; setPhase("revealed"); };
+  const doJump = (i) => { echo.current = ""; setAsk(null); setActiveIdx(i); setPhase("briefing"); };
+  /* Inject berpindah: halaman mulai dari paling atas, bukan dari posisi gulir terakhir. */
+  const firstInject = useRef(true);
+  useEffect(() => {
+    sorotIdx.current = -1; wrongIdx.current = -1;
+    if (firstInject.current) { firstInject.current = false; return; }
+    window.scrollTo({ top: 0, behavior: "auto" });
+  }, [activeIdx]);
+  /* Peringatan yang sedang terbuka dipegang di ref juga, supaya papan ketik
+     bisa menjawabnya tanpa membuat pendengar tombol dipasang ulang tiap kali
+     peringatannya berubah. */
+  const askRef = useRef(null);
+  askRef.current = ask;
+  const runAsk = useCallback(() => {
+    const a = askRef.current;
+    setAsk(null);
+    if (!a) return;
+    if (a.kind === "jump") doJump(a.idx);
+    else if (a.kind === "next") goNext();
+    else if (a.kind === "phase") { echo.current = ""; setPhase(a.to); }
+    else doReveal();
+  }, [goNext]);
+  /* Satu pintu. Semua jalan yang menutup jendela menjawab atau berpindah inject
+     lewat sini, jadi peringatannya tidak bisa terlewat hanya karena fasilitator
+     memakai papan ketik atau daftar inject di kiri, bukan tombolnya. */
+  const guard = (what, run) => {
+    if (phase === "open" && owedRef.current.length > 0) setAsk(what);
+    else run();
+  };
   const advance = useCallback(() => {
     echo.current = "";
     if (phase === "lobby") setPhase("briefing");
     else if (phase === "briefing") { setOpenedAt(serverNow()); setPhase("open"); }
-    else if (phase === "open") setPhase("revealed");
-    else goNext();
+    else if (phase === "open") {
+      if (lockRef.current) return;
+      if (owedRef.current.length > 0) setAsk({ kind: "reveal" });
+      else setPhase("revealed");
+    } else goNext();
   }, [phase, goNext]);
 
   useEffect(() => {
@@ -1167,19 +1596,48 @@ function Host({ onExit }) {
     const onKey = (e) => {
       if (e.target.closest && e.target.closest("input, textarea, select")) return;
       if (e.metaKey || e.ctrlKey || e.altKey) return;
+      /* Selama peringatan terbuka, papan ketik hanya menjawab peringatan itu.
+         Tanpa ini, Spasi yang ditekan dua kali akan membuka peringatan lalu
+         melewatinya, persis kejadian yang ingin dicegah. */
+      if (askRef.current) {
+        if (e.key === "Escape") { e.preventDefault(); setAsk(null); }
+        else if (e.key === " " || e.key === "Enter") { e.preventDefault(); if (canDrive) runAsk(); }
+        else e.preventDefault();
+        return;
+      }
       const k = String(e.key).toLowerCase();
       if (e.key === " ") { e.preventDefault(); if (canDrive) advance(); }
-      else if (k === "r" && phase === "open" && canDrive) { echo.current = ""; setPhase("revealed"); }
+      else if (k === "r" && phase === "open" && canDrive) {
+        if (lockRef.current) return;
+        if (owedRef.current.length > 0) setAsk({ kind: "reveal" });
+        else { echo.current = ""; setPhase("revealed"); }
+      }
       else if (k === "k" && phase === "revealed" && !keyShown && canDrive) send({ t: "showkey", roomId });
       else if (k === "c") setRoomOpen((v) => !v);
       else if (k === "p") openProjector();
-      else if (e.key === "ArrowRight") { if (canDrive) goNext(); }
+      /* S: pindah ke unit disorot berikutnya. Hanya menggulir layar ini. */
+      else if (k === "s") { if (phase === "revealed") goToUnit("sorot", sorotIdx); }
+      /* W: tekan pertama menyalakan tanda unit salah dan menuju yang pertama,
+         tekan berikutnya menuju unit salah berikutnya, dan setelah yang terakhir
+         tandanya dimatikan lagi. */
+      else if (k === "w") {
+        if (!canDrive || phase !== "revealed") return;
+        if (!hl.wrong) { jumpWrong.current = true; send({ t: "hl", roomId, wrong: true }); }
+        else if (wrongIdx.current + 1 < document.querySelectorAll(".rolerule.wrongunit").length) goToUnit("wrongunit", wrongIdx);
+        else { wrongIdx.current = -1; send({ t: "hl", roomId, wrong: false }); }
+      }
+      else if (e.key === "ArrowRight") {
+        if (!canDrive) return;
+        if (phase === "open" && owedRef.current.length > 0) setAsk({ kind: "next" });
+        else goNext();
+      }
       else if (e.key === "ArrowLeft") { if (canDrive) goPrev(); }
       else if (e.key === "Escape") setRoomOpen(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [screen, phase, keyShown, roomId, send, advance, goNext, goPrev, openProjector, canDrive]);
+  }, [screen, phase, keyShown, roomId, send, advance, goNext, goPrev, openProjector, canDrive,
+    runAsk, hl]);
 
   /* ---- setup ---- */
   if (screen === "setup") {
@@ -1204,6 +1662,9 @@ function Host({ onExit }) {
             <button className="link" onClick={() => loadRows(SAMPLE, "contoh-latihan")}>
               {t("Muat contoh latihan saja")}
             </button>
+            <p className="hint">
+              {t("Contohnya berisi lima inject dan enam unit, dan sengaja melewati setiap keadaan yang bisa muncul saat latihan sungguhan: jam yang berbeda antar unit, unit yang jendelanya habis lebih dulu lalu tertinggal, esai dengan jamnya sendiri, bobot bertingkat lewat bintang maupun kurung siku, inject yang memakai jam bawaan, inject tanpa batas waktu, inject yang hanya menanyai satu unit, dan satu inject dua bahasa.")}
+            </p>
 
             {/* Fasilitator kedua tidak memuat sheet. Ia masuk dengan kode dari
                 pemilik ruangan, dan kode itu yang menentukan haknya. */}
@@ -1293,6 +1754,9 @@ function Host({ onExit }) {
                   <Check label={t("Buka jawaban otomatis saat waktu habis")} checked={settings.autoReveal}
                     onChange={(v) => patchSettings({ autoReveal: v })}
                     hint={t("Menutup sesi menjawab dan memindahkan ruangan ke diskusi begitu waktu mencapai nol.")} />
+                  <Check label={t("Buka jawaban hanya setelah waktu habis")} checked={settings.lockReveal}
+                    onChange={(v) => patchSettings({ lockReveal: v })}
+                    hint={t("Mematikan tombol Buka jawaban selama masih ada sisa waktu, supaya tidak terpencet di tengah unit yang sedang mengetik. Kalau dibiarkan mati, tombolnya tetap bisa ditekan tapi memunculkan peringatan dulu.")} />
                   <Check label={t("Tampilkan peringkat")} checked={settings.leaderboard}
                     onChange={(v) => patchSettings({ leaderboard: v })}
                     hint={t("Memeringkat unit satu sama lain bisa membuat peserta defensif, bukan terbuka. Untuk latihan pertama, lebih aman dimatikan.")} />
@@ -1408,17 +1872,34 @@ function Host({ onExit }) {
   }
 
   const answeredBy = (q) => people.filter((p) => p.peran === q.peran && p.answers?.[q.qid]);
+  /* Unit yang punya setidaknya satu jawaban salah di inject ini, termasuk centang
+     yang sebagian salah. Esai tidak dihitung karena tidak punya benar atau salah. */
+  const unitWrong = (peran) => (inject?.questions || []).filter((q) => q.peran === peran)
+    .some((q) => answeredBy(q).some((p) => p.answers[q.qid]?.correct === false));
+  /* Saat diskusi, unit yang punya jawaban salah ditaruh paling atas supaya langsung
+     dibahas. Urutan di dalam tiap kelompok tetap mengikuti urutan sheet. */
+  const rolesByWrong = (roles) => [...roles.filter((r) => unitWrong(r)), ...roles.filter((r) => !unitWrong(r))];
+  /* ---- siapa yang masih berutang, dan berapa sisa waktu sebuah inject ----
+
+     Dihitung dengan urutan yang sama seperti server, dan hanya untuk unit yang
+     kursinya memang terisi, supaya peringatan di sini tidak menyebut unit yang
+     belum pernah masuk sementara server menganggapnya tidak berutang. */
   const seatsHere = inject.roles.map(seatOf).filter(Boolean);
   const allIn = seatsHere.length === inject.roles.length && seatsHere.length > 0 &&
     inject.questions.every((q) => seatOf(q.peran)?.answers?.[q.qid]);
 
   return (
     <>
-      <Bar conn={status} onExit={onExit}
+      <Bar conn={status} onExit={onExit} srv={roomId ? sbuild : ""}
         left={<>
           <span className="crumb">{inject.siklus}</span>
           <b className="injno">{tf("Inject {0}", inject.id)}</b>
           <PhaseSteps phase={phase} onPick={canDrive ? (k) => {
+            /* Menutup waktu menjawab dari sini pun harus lewat pintu yang sama. */
+            if (k === "revealed" && lockRef.current) return;
+            if (k !== "open" && phase === "open" && owedRef.current.length > 0) {
+              return setAsk({ kind: "phase", to: k });
+            }
             echo.current = "";
             if (k === "open" && phase !== "open") setOpenedAt(serverNow());
             setPhase(k);
@@ -1436,6 +1917,20 @@ function Host({ onExit }) {
           <button className="btn quiet" onClick={() => setRoomOpen(true)}>
             {t("Kursi")} · {people.length}/{model.roles.length}
           </button>
+          <button className={`btn quiet ${recapId ? "on" : ""}`} onClick={() => setRecapOpen(true)}
+            title={t("Buka inject yang sudah dijalankan")}>{t("Rekap")}</button>
+          <button className={`btn quiet ${susulList.length ? "on" : ""}`}
+            onClick={() => { setSusulErr(""); setSusulAsk(null); setSusulOpen(true); }}
+            title={t("Inject yang ditinggalkan dan masih bisa diselesaikan")}>
+            {t("Susulan")} · {susulList.length}
+          </button>
+          {canDrive && settings.mode === "auto" && (
+            <button className={`btn quiet pill ${paused ? "on" : ""}`}
+              title={t(paused ? "Jalankan lagi jam semua unit" : "Hentikan sementara jam semua unit")}
+              onClick={() => send({ t: "pause", roomId, on: !paused })}>
+              {paused ? t("Lanjutkan") : t("Jeda")}
+            </button>
+          )}
           <button className="btn quiet" onClick={openProjector} title={t("Buka tampilan proyektor")}>{t("Proyektor")}</button>
           <button className="btn quiet" onClick={() => setScreen("report")}>{t("Laporan")}</button>
         </>} />
@@ -1446,6 +1941,36 @@ function Host({ onExit }) {
           onRelease={(peran) => send({ t: "release", roomId, peran })}
           onClose={() => setRoomOpen(false)}
           onLobby={() => { echo.current = ""; setPhase("lobby"); setRoomOpen(false); }} />
+      )}
+
+      {recapOpen && (
+        <RecapPanel {...{ model, ran, activeIdx, people, unitOf, roleIdx, settings, recapId, canDrive }}
+          onShow={(id) => { setRecapId(id); send({ t: "recap", roomId, injectId: id }); }}
+          onClose={() => setRecapOpen(false)} />
+      )}
+
+      {susulOpen && (
+        <SusulPanel {...{ susulList, unitOf, roleIdx, canDrive, susulAsk, susulErr, catchup, inject }}
+          onAsk={(id) => { setSusulErr(""); setSusulAsk(id); }}
+          onCancel={() => setSusulAsk(null)}
+          onRun={(id) => {
+            setSusulAsk(null); setSusulOpen(false); setAsk(null);
+            echo.current = "";
+            send({ t: "catchup", roomId, injectId: id });
+          }}
+          onClose={() => { setSusulOpen(false); setSusulAsk(null); }} />
+      )}
+
+      {paused > 0 && (
+        <div className="pausebar" role="status">
+          <b>{t("Latihan dijeda.")}</b>{" "}
+          {t("Semua jam berhenti, termasuk jendela susulan, dan jawaban tidak bisa dikirim sampai dilanjutkan.")}
+        </div>
+      )}
+
+      {ask && canDrive && (
+        <AskModal {...{ ask, model, activeIdx, unitOf }} owed={owedNow}
+          left={leftNowSec()} onCancel={() => setAsk(null)} onGo={runAsk} />
       )}
 
       {teamOpen && (
@@ -1468,7 +1993,7 @@ function Host({ onExit }) {
                   {head && <li className="tlhead">{inj.siklus}</li>}
                   <li className={`tlrow ${state}`}>
                     <button disabled={!canDrive}
-                      onClick={() => { echo.current = ""; setActiveIdx(i); setPhase("briefing"); }}>
+                      onClick={() => guard({ kind: "jump", idx: i }, () => doJump(i))}>
                       <span className="tldot" aria-hidden="true" />
                       <span className="tlno">{inj.id}</span>
                       <span className="tltext">{words}{words ? "…" : "·"}</span>
@@ -1509,6 +2034,8 @@ function Host({ onExit }) {
 
               <div className="actbar">
                 {phase === "briefing" && (<>
+                  <PhaseTimer since={phaseAt} label={t("Waktu baca")}
+                    target={tgt.briefing || 0} onTarget={(v) => setTarget("briefing", v)} />
                   <span className="msg">
                     {t(canDrive
                       ? "Sudah tampil di semua perangkat. Bacakan, lalu buka waktu menjawab."
@@ -1536,20 +2063,32 @@ function Host({ onExit }) {
                 </>)}
 
                 {phase === "open" && (<>
-                  {settings.mode === "auto" && limitOf(inject.id) > 0
-                    ? <Ring openedAt={openedAt} limit={limitOf(inject.id)}
+                  {settings.mode === "auto" && maxOf(inject, false) > 0
+                    ? <Ring openedAt={openedAt} limit={maxOf(inject, false)}
                         cap={hasEssay(inject) ? t("pilihan") : ""} />
                     : <span className="msg">{t("Jawaban sudah dibuka.")}</span>}
-                  {settings.mode === "auto" && hasEssay(inject) && elimitOf(inject.id) > 0 && (
-                    <Ring openedAt={openedAt} limit={elimitOf(inject.id)} cap={t("esai")} />
+                  {settings.mode === "auto" && hasEssay(inject) && maxOf(inject, true) > 0 && (
+                    <Ring openedAt={openedAt} limit={maxOf(inject, true)} cap={t("esai")} />
                   )}
                   <span className="msg">
                     {seatsHere.length === 0 ? t("Belum ada unit yang mengambil kursi untuk inject ini")
                       : allIn ? t("Semua unit sudah menjawab")
                         : tf("Menunggu jawaban, {0} dari {1} unit sudah duduk", seatsHere.length, inject.roles.length)}
                   </span>
+                  {/* Menambah dan mengurangi berdiri berdampingan. Sebelumnya hanya ada
+                      penambah, dan satu satunya cara memendekkan jam yang terlanjur
+                      kepanjangan adalah mengetik ulang angkanya di tiap baris unit. */}
                   {canDrive && settings.mode === "auto" && (
                     <span className="addtime">
+                      <span className="unit">{t("Kurangi")}</span>
+                      {[300, 120, 60].map((sec) => (
+                        <button key={`m${sec}`} className="btn quiet pill"
+                          title={t(hasEssay(inject) ? "Mengurangi kedua jam" : "Mengurangi waktu menjawab")}
+                          onClick={() => {
+                            addTime(inject.id, -sec, false);
+                            if (hasEssay(inject)) addTime(inject.id, -sec, true);
+                          }}>&minus;{sec / 60}m</button>
+                      ))}
                       <span className="unit">{t("Tambah")}</span>
                       {[60, 120, 300].map((sec) => (
                         <button key={sec} className="btn quiet pill"
@@ -1561,14 +2100,24 @@ function Host({ onExit }) {
                       ))}
                     </span>
                   )}
+                  {/* Tombol ini dulu memanggil setPhase langsung, jadi ia satu satunya
+                      jalan keluar dari fase menjawab yang melewati peringatan. Sekarang
+                      ia lewat pintu yang sama dengan Spasi, R, dan daftar inject. */}
                   {canDrive && (
-                    <button className="btn" onClick={() => { echo.current = ""; setPhase("revealed"); }}>
+                    <button className="btn" disabled={revealLocked}
+                      title={revealLocked
+                        ? tf("Masih tersisa {0}. Pengaturan menahan tombol ini sampai waktunya habis.",
+                          fmt(leftNowSec() ?? 0))
+                        : ""}
+                      onClick={() => guard({ kind: "reveal" }, doReveal)}>
                       {t("Buka jawaban")}
                     </button>
                   )}
                 </>)}
 
                 {phase === "revealed" && (<>
+                  <PhaseTimer since={phaseAt} label={t("Lama diskusi")}
+                    target={tgt.revealed || 0} onTarget={(v) => setTarget("revealed", v)} />
                   <span className="msg">
                     {t(keyShown
                       ? "Kunci jawaban sudah tampil di semua layar."
@@ -1610,8 +2159,12 @@ function Host({ onExit }) {
                 </div>
               )}
 
-              {phase === "open" && (
-                <div className="tracker">
+              {/* Satu tempat untuk melihat tiap unit: kursinya, kemajuannya, dan
+                  jamnya. Waktu disetel dan ditambah di baris unit yang
+                  bersangkutan, bukan di panel terpisah, supaya fasilitator tidak
+                  perlu mencocokkan nama unit dengan kotak isian di tempat lain. */}
+              {(phase === "briefing" || phase === "open") && (
+                <div className={`tracker ${phase}`}>
                   {inject.roles.map((r) => {
                     const seat = seatOf(r);
                     const qs = inject.questions.filter((q) => q.peran === r);
@@ -1619,30 +2172,95 @@ function Host({ onExit }) {
                     const pct = qs.length ? Math.round((done / qs.length) * 100) : 0;
                     const finishedMs = seat && qs.length && done === qs.length
                       ? Math.max(...qs.map((q) => seat.answers[q.qid]?.ms || 0)) : null;
+                    const anyEssay = qs.some((q) => q.type === "open");
+                    const anyTile = qs.some((q) => q.type !== "open");
+                    /* Jendela unit ini adalah yang paling lambat menutup di antara
+                       pertanyaannya. Nol di salah satunya berarti tanpa batas. */
+                    const lims = [];
+                    if (anyTile) lims.push(limitOf(inject.id, r));
+                    if (anyEssay) lims.push(elimitOf(inject.id, r));
+                    const win = !lims.length || lims.some((v) => !v) ? 0 : Math.max(...lims);
+                    const own = utimes[`${inject.id}::${r}`] ?? "";
+                    const eown = uetimes[`${inject.id}::${r}`] ?? "";
+                    const timed = settings.mode === "auto";
                     return (
                       <div key={r} className={`trow ${seat && done === qs.length ? "in" : ""}`}
                         style={{ "--c": UNIT_VARS[(roleIdx(r) < 0 ? 0 : roleIdx(r)) % 6] }}>
                         <Crest peran={r} idx={roleIdx(r)} />
                         <span className="tname">{unitOf(r)}</span>
-                        <span className="tbar"><i style={{ width: `${pct}%` }} /></span>
-                        <span className="tcount mono">{done}/{qs.length}</span>
-                        {finishedMs != null
-                          ? <span className="tdone mono">{(finishedMs / 1000).toFixed(1)}s</span>
-                          : !seat ? <span className="tmiss">{t("kursi kosong")}</span>
-                            : <span className="tmiss">{t("sedang menjawab")}</span>}
+
+                        {phase === "open" && (<>
+                          <span className="tbar"><i style={{ width: `${pct}%` }} /></span>
+                          <span className="tcount mono">{done}/{qs.length}</span>
+                        </>)}
+
+                        {/* Jam unit ini. Saat briefing bisa diubah, saat menjawab
+                            berjalan mundur dan bisa ditambah. Tiap bagian selalu
+                            menempati slotnya, juga saat kosong, supaya kolomnya
+                            sejajar antar baris dan mudah dibaca sekilas. */}
+                        {timed && phase === "briefing" && (canDrive ? (
+                          <span className="tset">
+                            {anyTile ? (<>
+                              <input type="number" min="0" step="5" aria-label={tf("Waktu pilihan {0}", unitOf(r))}
+                                placeholder={String(limitOf(inject.id, null))} value={own}
+                                onChange={(e) => setUnitTime(inject.id, r, e.target.value)} />
+                              <span className="unit">{t("pilihan")}</span>
+                            </>) : <><span className="tslot" aria-hidden="true" />
+                              <span className="tslot" aria-hidden="true" /></>}
+                            {anyEssay ? (<>
+                              <input type="number" min="0" step="30" aria-label={tf("Waktu esai {0}", unitOf(r))}
+                                placeholder={String(Math.max(0,
+                                  elimitOf(inject.id, null) - (Number(settings.essayGrace) || 0)))}
+                                value={eown}
+                                onChange={(e) => setUnitETime(inject.id, r, e.target.value)} />
+                              <span className="unit">{t("esai")}</span>
+                            </>) : <><span className="tslot" aria-hidden="true" />
+                              <span className="tslot" aria-hidden="true" /></>}
+                          </span>
+                        ) : (
+                          <span className={`tclock ${win ? "mono" : "none"}`}>
+                            {win ? fmt(win) : t("tanpa batas")}
+                          </span>
+                        ))}
+
+                        {timed && phase === "open" && (<>
+                          <UnitClock openedAt={openedAt} limit={win} />
+                          <span className="taddslot">
+                            {canDrive && (
+                              <SetLeft now={win ? leftOfUnit(r) : null} unit={unitOf(r)}
+                                done={finishedMs != null}
+                                onSet={(v) => setUnitLeft(r, v)}
+                                onBump={(v) => addUnitTime(r, v)} />
+                            )}
+                          </span>
+                        </>)}
+
+                        <span className="tstate">
+                          {phase === "open" && finishedMs != null
+                            ? <span className="tdone mono">{(finishedMs / 1000).toFixed(1)}s</span>
+                            : !seat ? <span className="tmiss">{t("kursi kosong")}</span>
+                              : phase === "open"
+                                ? <span className="tmiss">{t("sedang menjawab")}</span>
+                                : <span className="tmiss">{t("sudah duduk")}</span>}
+                        </span>
                       </div>
                     );
                   })}
                 </div>
               )}
 
-              {phase === "revealed" && inject.roles.map((peran) => (
-                <div key={peran} className="rolegroup">
-                  <div className="rolerule" style={{ "--c": UNIT_VARS[(roleIdx(peran) < 0 ? 0 : roleIdx(peran)) % 6] }}>
+              {phase === "revealed" && rolesByWrong(inject.roles).map((peran) => (
+                <div key={peran} className={`rolegroup ${unitSorotOn(hl, inject, peran) ? "sorot" : ""}`}>
+                  <div className={`rolerule ${unitSorotOn(hl, inject, peran) ? "sorot" : ""} ${hl.wrong && unitWrong(peran) ? "wrongunit" : ""}`}
+                    style={{ "--c": UNIT_VARS[(roleIdx(peran) < 0 ? 0 : roleIdx(peran)) % 6] }}>
                     <Crest peran={peran} idx={roleIdx(peran)} />{unitOf(peran)}
+                    {unitSorotOn(hl, inject, peran) && (
+                      <span className="sorotdot" role="img" aria-label={t("Unit disorot")} title={t("Unit disorot")} />
+                    )}
+                    {hl.wrong && unitWrong(peran) && <span className="wrongmark">{t("Ada jawaban salah")}</span>}
                   </div>
                   {inject.questions.filter((q) => q.peran === peran).map((q) => (
-                    <QuestionResult key={q.qid} {...{ q, settings, keyShown, unitOf }}
+                    <QuestionResult key={q.qid} {...{ q, settings, keyShown, unitOf, hl }}
                       answers={answeredBy(q)}
                       onGrade={canGrade
                         ? (pid, qid, quality) => send({ t: "grade", roomId, pid, qid, quality })
@@ -1662,6 +2280,16 @@ function Host({ onExit }) {
                 </div>
               )}
 
+              {/* Siapa yang belum mengirim, terbaca terus menerus. Fasilitator perlu
+                  tahu ini untuk memutuskan kapan lanjut, tanpa membuka panel. */}
+              {canDrive && phase === "open" && (
+                <p className={`owednow ${owedNow.length ? "wait" : "done"}`}>
+                  {owedNow.length === 0
+                    ? t("Semua unit sudah mengirim jawaban.")
+                    : tf("Belum menjawab: {0}", owedNow.map(unitOf).join(", "))}
+                </p>
+              )}
+
               <div className="nav">
                 <button className="btn quiet" disabled={activeIdx === 0 || !canDrive} onClick={goPrev}>{t("Sebelumnya")}</button>
                 {!canDrive ? (
@@ -1671,15 +2299,7 @@ function Host({ onExit }) {
                       : "Anda memantau. Perpindahan inject dipegang fasilitator utama.")}
                   </span>
                 ) : activeIdx < model.injects.length - 1 ? (
-                  confirmNext ? (
-                    <span className="confirm">
-                      <span className="msg">{tf("Pindahkan semua ke inject {0}?", model.injects[activeIdx + 1].id)}</span>
-                      <button className="btn quiet" onClick={() => setConfirmNext(false)}>{t("Batal")}</button>
-                      <button className="btn" onClick={goNext}>{t("Ya, lanjut")}</button>
-                    </span>
-                  ) : (
-                    <button className="btn" onClick={() => setConfirmNext(true)}>{t("Inject berikutnya")}</button>
-                  )
+                  <button className="btn" onClick={() => setAsk({ kind: "next" })}>{t("Inject berikutnya")}</button>
                 ) : (
                   <button className="btn" onClick={() => setScreen("report")}>{t("Selesai")}</button>
                 )}
@@ -1687,7 +2307,7 @@ function Host({ onExit }) {
 
               <p className="keys">
                 <kbd>{t("Spasi")}</kbd> {t("lanjut")} · <kbd>R</kbd> {t("buka jawaban")} · <kbd>K</kbd> {t("tampilkan kunci")} ·{" "}
-                <kbd>←</kbd> <kbd>→</kbd> {t("pindah inject")} · <kbd>C</kbd> {t("kursi")} · <kbd>P</kbd> {t("proyektor")}
+                <kbd>←</kbd> <kbd>→</kbd> {t("pindah inject")} · <kbd>C</kbd> {t("kursi")} · <kbd>P</kbd> {t("proyektor")} · <kbd>S</kbd> {t("ke unit disorot")} · <kbd>W</kbd> {t("ke unit salah")}
               </p>
             </>
           )}
@@ -1701,6 +2321,350 @@ function Host({ onExit }) {
 
 /* Beberapa fasilitator dalam satu ruangan. Pemilik membuat kode, dan tiap kode
    membawa perannya sendiri, jadi peran ditentukan saat kode dibuat. */
+/* Rekap inject yang sudah dijalankan, untuk dibahas lagi di inject berikutnya.
+   Fasilitator memegang deck lengkap beserta tanda kunci, dan roster membawa
+   seluruh jawaban tiap unit sejak awal, jadi panel ini tidak meminta apa pun
+   ke server. Yang lewat jaringan hanya satu hal: nomor inject yang dilempar ke
+   proyektor. */
+/* Inject yang ditinggalkan sementara masih ada unit yang berutang jawaban.
+
+   Membuka susulan membawa seluruh ruangan kembali ke inject itu dengan sisa
+   waktunya, dan unit yang sudah menjawab terkunci. Keduanya disebutkan di
+   peringatan sebelum tombolnya bekerja, karena yang satu menghentikan jalannya
+   latihan sebentar dan yang satu tidak bisa dibatalkan. */
+/* Jam fase untuk fasilitator: sudah berapa lama ruangan membaca skenario,
+   atau sudah berapa lama diskusi berjalan. Fase menjawab sudah punya cincin
+   hitung mundurnya sendiri, jadi jam ini hanya tampil di Briefing dan Diskusi.
+
+   Jamnya menghitung naik, bukan mundur, karena gunanya berjaga jaga: tidak ada
+   yang terkunci saat angkanya lewat. Target boleh dipasang kalau ingin diberi
+   tanda, dan angkanya berubah warna begitu target terlewati. Semua ini hanya
+   ada di layar fasilitator dan tidak menyentuh skor apa pun. Saat latihan
+   dijeda jamnya ikut berhenti, karena dihitung lewat serverNow yang sama. */
+function PhaseTimer({ since, label, target, onTarget }) {
+  const [now, setNow] = useState(() => serverNow());
+  useEffect(() => {
+    const iv = setInterval(() => setNow(serverNow()), 500);
+    return () => clearInterval(iv);
+  }, []);
+  const el = since ? Math.max(0, Math.floor((now - since) / 1000)) : 0;
+  const over = target ? el - target : null;
+  const late = over != null && over >= 0;
+  return (
+    <span className={`ptimer ${late ? "over" : ""}`}>
+      <span className="plab">{label}</span>
+      <b className="mono">{fmt(el)}</b>
+      {target > 0 && (
+        <small className="mono">
+          {late ? tf("lewat {0}", fmt(over)) : tf("dari {0}", fmt(target))}
+        </small>
+      )}
+      <span className="ptgt" title={t("Pasang target supaya jamnya memberi tanda saat terlewati. Tekan lagi untuk melepasnya.")}>
+        {[60, 120, 180, 300].map((sec) => (
+          <button key={sec} className={`btn quiet pill ${target === sec ? "on" : ""}`}
+            onClick={() => onTarget(target === sec ? 0 : sec)}>{sec / 60}m</button>
+        ))}
+      </span>
+    </span>
+  );
+}
+
+/* Isian sisa waktu untuk satu unit, dipakai saat inject sedang berjalan.
+
+   Isiannya sengaja tidak dikendalikan React. Angka yang ditampilkan sebagai
+   bayangan berubah tiap detik, dan kalau React ikut menyetel nilainya, angka
+   yang sedang diketik fasilitator akan tertimpa di tengah ketikan. Nilainya
+   dipakai saat Enter atau saat kotaknya ditinggalkan, lalu kotaknya kosong
+   lagi supaya bayangan sisa waktu yang baru terbaca. */
+function SetLeft({ now, unit, done, onSet, onBump }) {
+  const ref = useRef(null);
+  const clear = () => { if (ref.current) ref.current.value = ""; };
+  const apply = () => {
+    const el = ref.current;
+    if (!el) return;
+    const raw = el.value.trim();
+    el.value = "";
+    if (!raw) return;
+    /* Tanda di depan angka yang menentukan artinya. "90" berarti sisanya jadi
+       sembilan puluh detik, "-30" berarti dikurangi tiga puluh detik. Dua duanya
+       dibutuhkan: menyetel saat memberi jatah baru, menambah atau mengurangi
+       saat sekadar menggeser sedikit. */
+    const m = /^([+\u2212-]?)\s*(\d+)$/.exec(raw);
+    if (!m) return;
+    const n = Number(m[2]);
+    if (!Number.isFinite(n)) return;
+    if (m[1] === "+") onBump(n);
+    else if (m[1]) onBump(-n);
+    else onSet(n);
+  };
+  /* Unit yang sudah mengirim jawabannya tetap memegang kotak dan tombolnya,
+     hanya dimatikan dan diberi warna hijau. Dulu ketiganya dilepas begitu unit
+     selesai, dan barisnya langsung kehilangan tiga kolom sehingga kolom di
+     kanannya melompat dan tabelnya sulit dibaca sekilas. Dimatikan, bukan
+     sekadar diabaikan, karena mengubah jendela setelah jawabannya masuk akan
+     menggeser perhitungan poin yang sudah terlanjur dibukukan. */
+  return (
+    <>
+      <span className={`tlivebox ${done ? "done" : ""}`}>
+        <input ref={ref} className="tlive" type="text" inputMode="numeric"
+          disabled={done}
+          title={done ? tf("{0} sudah mengirim jawabannya, jendelanya tidak diubah lagi.", unit)
+            : tf("Sisa waktu {0}. Ketik angka untuk menyetel sisanya, atau -30 dan +30 untuk menggeser. Enter untuk menerapkan.", unit)}
+          aria-label={tf("Sisa waktu {0} dalam detik", unit)}
+          placeholder={now == null ? "∞" : String(now)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") { e.preventDefault(); apply(); ref.current?.blur(); }
+            if (e.key === "Escape") { e.preventDefault(); clear(); ref.current.blur(); }
+          }}
+          onBlur={apply} />
+        <span className="tlivesuf">{t("dtk")}</span>
+      </span>
+      {/* Menekan tombol ini tidak boleh membuat kotak di sebelahnya kehilangan
+          fokus lebih dulu, karena angka yang belum jadi akan ikut diterapkan
+          dan tombolnya menambah di atas angka itu. preventDefault menahan
+          perpindahan fokus, lalu isinya dibuang. */}
+      <button className={`btn quiet pill tadd ${done ? "done" : ""}`} disabled={done}
+        title={tf("Kurangi satu menit untuk {0} saja", unit)}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => { clear(); onBump(-60); }}>&minus;1m</button>
+      <button className={`btn quiet pill tadd ${done ? "done" : ""}`} disabled={done}
+        title={tf("Tambah satu menit untuk {0} saja", unit)}
+        onMouseDown={(e) => e.preventDefault()}
+        onClick={() => { clear(); onBump(60); }}>+1m</button>
+    </>
+  );
+}
+
+/* Peringatan sebelum waktu menjawab ditutup atau ruangan berpindah inject.
+
+   Sebelumnya peringatan ini menempel di bilah navigasi, di dasar halaman yang
+   panjang. Fasilitator yang menekan Spasi sambil melihat bagian atas layar
+   tidak pernah melihatnya, jadi perpindahan terasa terjadi tanpa konfirmasi.
+   Sekarang ia berdiri di tengah layar dan menahan papan ketik sampai dijawab. */
+function AskModal({ ask, model, activeIdx, owed, unitOf, left, onCancel, onGo }) {
+  const closing = ask.kind === "reveal" || ask.kind === "phase";
+  const target = model.injects[ask.kind === "jump" ? ask.idx : activeIdx + 1];
+  return (
+    <div className="scrim mid" onClick={onCancel}>
+      <aside className="panel ask" onClick={(e) => e.stopPropagation()} role="alertdialog"
+        aria-label={t(closing ? "Tutup waktu menjawab" : "Pindah inject")}>
+        <div className="phead">
+          <h2>{closing ? t("Tutup waktu menjawab sekarang?")
+            : tf("Pindahkan semua ke inject {0}?", target?.id ?? "?")}</h2>
+        </div>
+        {owed.length > 0 ? (
+          <p className="owedwarn">
+            <b>{tf("Belum selesai di inject ini: {0}.", owed.map(unitOf).join(", "))}</b>{" "}
+            {closing
+              ? t("Menutup waktu menjawab menghentikan mereka juga. Sisa waktunya tetap tersimpan dan inject ini bisa diselesaikan lewat Susulan, tapi mereka tidak bisa melanjutkan sambil ruangan membahas inject ini, karena pembahasannya akan terdengar.")
+              : left === null
+                ? t("Inject ini tidak punya batas waktu, jadi jendelanya tetap terbuka untuk mereka.")
+                : tf("Sisa waktu mereka {0} dan tidak hangus. Inject ini tetap terbuka di perangkat mereka, berdampingan dengan inject yang baru.", fmt(left))}{" "}
+            {closing ? "" : t("Inject ini juga tetap bisa dibuka lagi lewat Susulan, selama kuncinya belum dibacakan.")}
+          </p>
+        ) : (
+          <p className="hint">{t("Semua unit sudah mengirim jawaban.")}</p>
+        )}
+        <div className="surow">
+          <button className="btn quiet" onClick={onCancel}>{t("Batal")} · Esc</button>
+          <button className="btn" onClick={onGo}>
+            {t(closing ? "Ya, tutup" : "Ya, lanjut")} · {t("Spasi")}
+          </button>
+        </div>
+      </aside>
+    </div>
+  );
+}
+
+function SusulPanel({ susulList, unitOf, roleIdx, canDrive, susulAsk, susulErr,
+  catchup, inject, onAsk, onCancel, onRun, onClose }) {
+  useEffect(() => {
+    const esc = (e) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, [onClose]);
+
+  return (
+    <div className="scrim" onClick={onClose}>
+      <aside className="panel" onClick={(e) => e.stopPropagation()} role="dialog"
+        aria-label={t("Susulan")}>
+        <div className="phead">
+          <h2>{t("Susulan")}</h2>
+          <button className="btn quiet" onClick={onClose}>{t("Tutup")}</button>
+        </div>
+        <p className="hint">
+          {t("Unit tidak selesai pada waktu yang sama. Kalau sebagian unit sudah mengirim jawabannya, Anda boleh lanjut ke inject berikutnya tanpa menunggu yang lain, lalu kembali ke sini untuk menyelesaikan inject yang tertinggal. Sisa waktu unit itu disimpan, jadi mereka tidak mendapat waktu baru dan nilainya tetap sebanding dengan unit yang mengerjakan tepat waktu.")}
+        </p>
+
+        {catchup && (
+          <p className="hint on">
+            {tf("Inject {0} sedang berjalan sebagai susulan.", inject?.id)}
+          </p>
+        )}
+        {susulErr && <p className="hint bad">{t(susulErr)}</p>}
+
+        {susulList.length === 0 && (
+          <p className="hint empty">
+            {t("Tidak ada inject yang menunggu. Sebuah inject masuk ke daftar ini kalau waktu menjawabnya pernah dibuka, lalu ditinggalkan sementara masih ada unit yang belum mengirim jawaban, jendelanya masih menyisakan waktu, dan kuncinya belum dibacakan. Jendela yang sudah habis terpakai tidak muncul di sini, karena tidak ada sisa waktu untuk disusulkan.")}
+          </p>
+        )}
+
+        <ul className="susullist">
+          {susulList.map(({ inj, owed, left }) => {
+            const asking = String(susulAsk) === String(inj.id);
+            return (
+              <li key={inj.id}>
+                <div className="suhead">
+                  <b>{tf("Inject {0}", inj.id)}</b>
+                  <small>{inj.siklus}</small>
+                  <span className="suleft mono">
+                    {left === null ? t("tanpa batas waktu") : tf("sisa {0}", fmt(left))}
+                  </span>
+                </div>
+                <div className="suunits">
+                  {owed.map((r) => (
+                    <span key={r} className="chip">
+                      <Crest peran={r} idx={roleIdx(r)} />{unitOf(r)}
+                    </span>
+                  ))}
+                </div>
+                {!canDrive ? (
+                  <p className="hint">{t("Susulan dijalankan fasilitator utama.")}</p>
+                ) : asking ? (
+                  <div className="suask">
+                    <p>
+                      {tf("Seluruh ruangan akan kembali ke inject {0} dengan sisa waktu {1}.",
+                        inj.id, left === null ? t("tanpa batas") : fmt(left))}{" "}
+                      {t("Unit yang sudah menjawab hanya melihat: jawabannya terkunci dan tidak bisa diubah. Kuncinya belum boleh dibacakan sebelum susulan ini ditutup, karena jawaban yang benar akan terdengar seluruh ruangan.")}
+                    </p>
+                    <div className="surow">
+                      <button className="btn quiet" onClick={onCancel}>{t("Batal")}</button>
+                      <button className="btn" onClick={() => onRun(inj.id)}>{t("Ya, buka susulan")}</button>
+                    </div>
+                  </div>
+                ) : (
+                  <button className="btn quiet pill" onClick={() => onAsk(inj.id)}>
+                    {t("Buka susulan")}
+                  </button>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </aside>
+    </div>
+  );
+}
+
+function RecapPanel({ model, ran, activeIdx, people, unitOf, roleIdx, settings,
+  recapId, canDrive, onShow, onClose }) {
+  const [openId, setOpenId] = useState(null);
+  useEffect(() => {
+    const esc = (e) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, [onClose]);
+
+  const done = new Set((ran || []).map(String));
+  const list = model.injects
+    .map((inj, idx) => ({ inj, idx }))
+    .filter((x) => x.idx !== activeIdx && done.has(String(x.inj.id)));
+
+  return (
+    <div className="scrim" onClick={onClose}>
+      <aside className="panel" onClick={(e) => e.stopPropagation()} role="dialog"
+        aria-label={t("Rekap inject")}>
+        <div className="phead">
+          <h2>{t("Rekap inject")}</h2>
+          <button className="btn quiet" onClick={onClose}>{t("Tutup")}</button>
+        </div>
+        <p className="hint">
+          {t("Inject yang sudah dijalankan, lengkap dengan jawaban tiap unit dan kuncinya. Pakai ini untuk menyambungkan inject sekarang dengan keputusan sebelumnya.")}
+        </p>
+
+        {list.length === 0 && (
+          <p className="hint empty">
+            {t("Belum ada inject yang bisa direkap. Sebuah inject masuk ke daftar ini setelah waktu menjawabnya pernah dibuka, karena sebelum itu belum ada jawaban untuk dibahas. Membuka ruangan baru juga mengosongkan daftar ini.")}
+          </p>
+        )}
+
+        <ul className="recaplist">
+          {list.map(({ inj }) => {
+            const open = openId === inj.id;
+            const onProj = String(recapId) === String(inj.id);
+            return (
+              <li key={inj.id} className={open ? "open" : ""}>
+                <div className="rchead">
+                  <button className="rctitle" onClick={() => setOpenId(open ? null : inj.id)}>
+                    <b>{tf("Inject {0}", inj.id)}</b>
+                    <small>{inj.siklus}</small>
+                  </button>
+                  {canDrive && (
+                    <button className={`btn quiet pill ${onProj ? "on" : ""}`}
+                      onClick={() => onShow(onProj ? null : inj.id)}>
+                      {t(onProj ? "Lepas dari proyektor" : "Tampilkan di proyektor")}
+                    </button>
+                  )}
+                </div>
+                {open && (
+                  <div className="rcbody">
+                    {inj.condition && (
+                      <blockquote className="rccond">{inj.condition}</blockquote>
+                    )}
+                    {inj.questions.map((q) => {
+                      const keyIdx = (q.choices || [])
+                        .map((c, i) => (c.correct ? i : -1)).filter((i) => i >= 0);
+                      const rs = people.filter((p) => p.peran === q.peran);
+                      return (
+                        <div className="rcq" key={q.qid}>
+                          <p className="rcpunit">
+                            <Crest peran={q.peran} idx={roleIdx(q.peran)} size={18} />
+                            {unitOf(q.peran)}
+                          </p>
+                          <p className="rcqtext">{q.text}</p>
+                          {keyIdx.length > 0 && (
+                            <p className="rckey">
+                              <span className="lab">{t("Kunci")}</span>
+                              {keyIdx.map((i) => q.choices[i].text).join("; ")}
+                            </p>
+                          )}
+                          <ul className="rcans">
+                            {rs.length === 0 && (
+                              <li className="none">{t("Unit ini tidak hadir di inject itu.")}</li>
+                            )}
+                            {rs.map((p) => {
+                              const a = p.answers?.[q.qid];
+                              if (!a) return (
+                                <li key={p.pid} className="none">{t("Tidak ada jawaban terkirim")}</li>
+                              );
+                              const cls = a.correct ? "ok" : a.acc > 0 ? "part"
+                                : a.correct === false ? "no" : "";
+                              return (
+                                <li key={p.pid} className={cls}>
+                                  <span className="rcatext">{a.text || "·"}</span>
+                                  {settings?.mode === "auto" && (
+                                    <span className="rcapts mono">
+                                      {a.points ? `+${a.points.toLocaleString()}` : "0"}
+                                    </span>
+                                  )}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </aside>
+    </div>
+  );
+}
+
 function TeamPanel({ hosts, hostCodes, isOwner, role, status, onAdd, onRemove, onResync, onClose }) {
   const [newRole, setNewRole] = useState("grader");
   const [label, setLabel] = useState("");
@@ -1896,7 +2860,7 @@ function RoomPanel({ codes, model, settings, unitOf, seatOf, canDrive = true,
 
 const picksOf = (a) => (a ? (a.picks || (a.choice != null ? [a.choice] : [])) : []);
 
-function QuestionResult({ q, answers, settings, onGrade, showExpected, toggleExpected, keyShown, unitOf }) {
+function QuestionResult({ q, answers, settings, onGrade, showExpected, toggleExpected, keyShown, unitOf, hl }) {
   const isCheck = q.type === "checkbox";
   const isAuto = settings.mode === "auto" && (q.type === "choice" || isCheck);
   const correctIdx = q.choices ? q.choices.findIndex((c) => c.correct) : -1;
@@ -1929,8 +2893,9 @@ function QuestionResult({ q, answers, settings, onGrade, showExpected, toggleExp
                 : c.stars > 0 ? "★".repeat(c.stars)
                   : c.wRaw != null && c.wRaw > 0 ? `bobot ${c.wRaw}` : "";
               return (
-                <li key={c.i} className={`vrow ${isKey ? "correct" : ""}`} style={{ "--c": o.c }}>
-                  <span className="vglyph"><Glyph shape={o.shape} size={14} /></span>
+                <li key={c.i} style={{ "--c": o.c }}
+                  className={`vrow ${isKey ? "correct" : ""}`}>
+                  <span className="vglyph"><Mark plain={plainChoice(q)} i={c.i} size={14} /></span>
                   <span className="vtrack">
                     <i className="vfill" style={{ width: `${(c.n / total) * 100}%` }} />
                     <span className="vlabel">
@@ -1945,7 +2910,7 @@ function QuestionResult({ q, answers, settings, onGrade, showExpected, toggleExp
                           baris hanya menambah keramaian tanpa menambah keterangan. */}
                     </span>
                   </span>
-                  <span className="vn mono">{c.n}<em>{t("unit")}</em></span>
+                  <span className="vn mono">{c.n}<em>{t("dipilih")}</em></span>
                 </li>
               );
             })}
@@ -1965,7 +2930,7 @@ function QuestionResult({ q, answers, settings, onGrade, showExpected, toggleExp
                   <span className="wopt">
                     {picks.map((i) => {
                       const o = optOf(i);
-                      return <span key={i} style={{ color: o.c }}><Glyph shape={o.shape} size={11} /></span>;
+                      return <span key={i} style={{ color: o.c }}><Mark plain={plainChoice(q)} i={i} size={11} /></span>;
                     })}
                   </span>
                   <span className="ms mono">{(a.ms / 1000).toFixed(1)}s</span>
@@ -2026,6 +2991,112 @@ function QuestionResult({ q, answers, settings, onGrade, showExpected, toggleExp
 
 /* =========================== PARTICIPANT =========================== */
 
+/* Satu pertanyaan dari inject yang sudah lewat, dengan jawaban unit ini.
+   Dipakai blok konteks maupun panel riwayat, supaya keduanya tidak pernah
+   menampilkan hal yang sama dengan cara yang berbeda. */
+function PastQ({ q, a, k, pick }) {
+  const keyIdx = k ? (k.is || [k.i]) : null;
+  const names = (list) => (list || [])
+    .map((i) => { const c = q.choices?.[i]; return c ? pick(c.text, c.alt) : ""; })
+    .filter(Boolean).join("; ");
+  const mineIdx = a ? (a.picks || (a.choice != null ? [a.choice] : [])) : [];
+  const cls = !a ? "miss"
+    : a.correct ? "ok" : a.acc > 0 ? "part" : a.correct === false ? "no" : "";
+  return (
+    <div className={`pastq ${cls}`}>
+      <p className="pqq">{pick(q.text, q.alt)}</p>
+      <p className="pqa">
+        <span className="lab">{t("Jawaban unit Anda")}</span>
+        {a ? (names(mineIdx) || a.text || "·") : t("Tidak ada jawaban terkirim")}
+      </p>
+      {a && a.quality != null && (
+        <p className="pqn"><span className="lab">{t("Nilai esai")}</span>{tf("{0} dari 10", a.quality)}</p>
+      )}
+      {keyIdx && (
+        <p className="pqk">
+          <span className="lab">{t("Kunci")}</span>
+          {names(keyIdx) || (k.texts ? k.texts.join("; ") : k.text)}
+        </p>
+      )}
+    </div>
+  );
+}
+
+/* Konteks inject sebelumnya di layar peserta. */
+function PrevContext({ inject, answers, keyMap, pick }) {
+  const [open, setOpen] = useState(false);
+  const qs = inject.questions || [];
+  if (!qs.length) return null;
+  return (
+    <div className={`prevctx ${open ? "open" : ""}`}>
+      <button className="pcbtn" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <span className="lab">{tf("Inject {0} sebelumnya", inject.id)}</span>
+        <span className="pcmore">{t(open ? "Tutup" : "Lihat jawaban unit Anda")}</span>
+      </button>
+      {open && (
+        <div className="pcbody">
+          {inject.condition && (
+            <p className="pccond">{pick(inject.condition, inject.conditionAlt)}</p>
+          )}
+          {qs.map((q) => (
+            <PastQ key={q.qid} q={q} a={answers?.[q.qid]} k={keyMap[q.qid]} pick={pick} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* Riwayat inject yang sudah lewat, hanya baca. */
+function HistoryPanel({ injects, answers, keys, pick, onClose }) {
+  const [openId, setOpenId] = useState(injects.length ? injects[injects.length - 1].id : null);
+  useEffect(() => {
+    const esc = (e) => e.key === "Escape" && onClose();
+    window.addEventListener("keydown", esc);
+    return () => window.removeEventListener("keydown", esc);
+  }, [onClose]);
+  return (
+    <div className="scrim" onClick={onClose}>
+      <aside className="panel" onClick={(e) => e.stopPropagation()} role="dialog"
+        aria-label={t("Riwayat")}>
+        <div className="phead">
+          <h2>{t("Riwayat")}</h2>
+          <button className="btn quiet" onClick={onClose}>{t("Tutup")}</button>
+        </div>
+        <p className="hint">
+          {t("Inject yang sudah lewat beserta jawaban yang unit Anda kirim. Hanya bisa dibaca, jawabannya tidak bisa diubah lagi.")}
+        </p>
+        <ul className="recaplist">
+          {injects.map((inj) => {
+            const open = openId === inj.id;
+            return (
+              <li key={inj.id} className={open ? "open" : ""}>
+                <div className="rchead">
+                  <button className="rctitle" onClick={() => setOpenId(open ? null : inj.id)}>
+                    <b>{tf("Inject {0}", inj.id)}</b>
+                    <small>{inj.siklus}</small>
+                  </button>
+                </div>
+                {open && (
+                  <div className="rcbody">
+                    {inj.condition && (
+                      <blockquote className="rccond">{pick(inj.condition, inj.conditionAlt)}</blockquote>
+                    )}
+                    {(inj.questions || []).map((q) => (
+                      <PastQ key={q.qid} q={q} a={answers?.[q.qid]}
+                        k={(keys[inj.id] || {})[q.qid]} pick={pick} />
+                    ))}
+                  </div>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      </aside>
+    </div>
+  );
+}
+
 function Participant() {
   const [me, setMe] = useState(null);
   const [codeIn, setCodeIn] = useState("");
@@ -2039,8 +3110,23 @@ function Participant() {
   const [ticks, setTicks] = useState({});   // qid -> number[], uncommitted checkbox picks
   const [times, setTimes] = useState({});   // per-inject windows, kept in step with the host
   const [etimes, setEtimes] = useState({}); // jendela esai per inject
+  /* Jendela milik unit tertentu pada inject tertentu, berkunci "injectId::peran". */
+  const [utimes, setUtimes] = useState({});
+  const [uetimes, setUetimes] = useState({});
   const [msg, setMsg] = useState("");
-  const [key, setKey] = useState({});
+  /* Kunci disimpan per inject, bukan satu wadah yang ditimpa tiap pindah inject.
+     Riwayat dan blok konteks membaca inject yang sudah lewat, jadi kuncinya
+     harus tetap ada setelah ruangan berpindah ke inject berikutnya. */
+  const [keys, setKeys] = useState({});
+  const [ran, setRan] = useState([]);       // inject yang pernah dibuka fasilitator
+  /* Jendela inject lama yang dibiarkan hidup untuk unit yang belum selesai, dan
+     nomor inject yang perangkat ini pilih untuk diselesaikan dulu. */
+  const [carry, setCarry] = useState({});
+  const [carryWin, setCarryWin] = useState({});   // nomor jendela tiap susulan
+  const [stay, setStay] = useState(null);
+  /* Jeda dari fasilitator. Nol berarti berjalan. */
+  const [paused, setPaused] = useState(0);
+  const [histOpen, setHistOpen] = useState(false);
   const [booted, setBooted] = useState(false);
   const [evicted, setEvicted] = useState(false);
   const codeRef = useRef(null);
@@ -2061,15 +3147,29 @@ function Participant() {
         possible: m.me.possible || 0, pct: m.me.pct ?? null };
       setMe(rec); lsSet(K_ME, rec);
       setDeck(m.deck); setState(m.state); setSettings(m.settings);
+      setUtimes(m.utimes || {}); setUetimes(m.uetimes || {});
       if (m.times) setTimes(m.times);
       if (m.etimes) setEtimes(m.etimes);
+      if (m.ran) setRan(m.ran);
+      if (m.keys) setKeys(m.keys);
+      setCarry(m.carry || {}); setCarryWin(m.carryWin || {});
+      setPaused(m.paused || 0); setPauseMark(m.paused || 0);
       setMsg(""); setTaken(null); setEvicted(false);
     } else if (m.t === "codeok") { setPeek(m); setMsg(""); }
     else if (m.t === "seattaken") { setTaken(m); setMsg(""); }
-    else if (m.t === "state") setState({ activeIdx: m.activeIdx, phase: m.phase,
-      openedAt: m.openedAt, limit: m.limit, elimit: m.elimit, keyShown: !!m.keyShown });
+    else if (m.t === "state") {
+      setState({ activeIdx: m.activeIdx, phase: m.phase, catchup: !!m.catchup, win: m.win,
+        openedAt: m.openedAt, limit: m.limit, elimit: m.elimit, keyShown: !!m.keyShown });
+      setPaused(m.paused || 0); setPauseMark(m.paused || 0);
+      if (m.ran) setRan(m.ran);
+      if (m.carry) setCarry(m.carry);
+      if (m.carryWin) setCarryWin(m.carryWin);
+    }
+    else if (m.t === "carry") { setCarry(m.carry || {}); setCarryWin(m.carryWin || {}); }
     else if (m.t === "settings") {
       setSettings(m.settings);
+      if (m.utimes) setUtimes(m.utimes);
+      if (m.uetimes) setUetimes(m.uetimes);
       if (m.times) setTimes(m.times);
       if (m.etimes) setEtimes(m.etimes);
     }
@@ -2082,9 +3182,13 @@ function Participant() {
       setMsg("Terkirim."); setTimeout(() => setMsg(""), 1800);
     }
     else if (m.t === "locked") setMsg("Jawaban sudah ditutup.");
+    else if (m.t === "paused") setMsg("Latihan sedang dijeda, jawaban belum bisa dikirim.");
     else if (m.t === "timeup") setMsg("Waktu untuk pertanyaan ini sudah habis.");
     else if (m.t === "nosuch") { setPeek(null); setMsg("Tidak ada latihan dengan kode itu."); }
-    else if (m.t === "key") setKey(m.key || {});
+    else if (m.t === "key") {
+      /* Digabung, bukan ditimpa: inject lama tetap memegang kuncinya. */
+      setKeys((prev) => ({ ...prev, [m.injectId]: m.key || {} }));
+    }
     else if (m.t === "time") noteTimeSample(m.c, m.s);
     else if (m.t === "evicted") {
       lsDel(K_ME); setMe(null); setDeck(null); setState(null); setEvicted(true);
@@ -2113,28 +3217,126 @@ function Participant() {
   const leave = () => {
     if (me?.roomId && me?.pid) send({ t: "leave", roomId: me.roomId, pid: me.pid });
     nukeAll(); setMe(null); setDeck(null); setState(null);
-    setCodeIn(""); setPeek(null); setTaken(null); setKey({});
+    setCodeIn(""); setPeek(null); setTaken(null); setKeys({}); setRan([]);
+    setCarry({}); setCarryWin({}); setStay(null); setUtimes({}); setUetimes({});
   };
 
   /* Derived above every early return. useExpired sat below them, so it only
      ran once a device had joined — the hook count changed between renders,
      which is React error #310. */
-  const phase = state?.phase || "lobby";
-  const inject = deck?.injects?.[state?.activeIdx ?? 0];
+  /* ---- inject yang dilihat perangkat ini -------------------------------
+
+     Biasanya sama dengan inject yang sedang dibuka fasilitator. Bedanya hanya
+     muncul kalau fasilitator sudah lanjut sementara unit ini masih berutang
+     jawaban: jendela inject lama dibiarkan hidup dengan jam aslinya, dan unit
+     ini memilih sendiri mau menyelesaikannya dulu atau ikut pindah. Layarnya
+     bertahan di inject lama secara bawaan, supaya jawaban yang sedang diketik
+     tidak hilang dari layar tanpa diminta. */
+  const roomIdx = state?.activeIdx ?? 0;
+  const carryMine = useMemo(() => {
+    if (!deck?.injects) return [];
+    return Object.keys(carry || {})
+      .map((id) => {
+        const idx = deck.injects.findIndex((i) => String(i.id) === String(id));
+        return { id, idx, inj: deck.injects[idx], at: Number(carry[id]) };
+      })
+      /* Deck peserta hanya memuat pertanyaan unitnya sendiri, jadi pemeriksaan
+         ini sudah berarti "unit saya belum selesai". */
+      .filter((x) => x.inj && x.idx !== roomIdx
+        && (x.inj.questions || []).length > 0
+        /* Masih ada yang bisa dikerjakan: pertanyaan yang belum dijawab, atau
+           jawaban dari jendela ini yang masih boleh diubah selama waktunya ada. */
+        && (x.inj.questions || []).some((q) => !me?.answers?.[q.qid]
+          || (carryWin[x.id] != null && me?.answers?.[q.qid]?.win === carryWin[x.id])));
+  }, [carry, carryWin, deck, roomIdx, me]);
+  const stayOn = carryMine.find((x) => String(x.id) === String(stay)) || null;
+  /* Jam di tab inject sama dengan jam besar: jam esai hanya ikut dihitung kalau
+     unit ini memang punya pertanyaan esai di inject itu. */
+  const tabLimit = (inj) => !inj ? 0 : Math.max(windowOf(inj.id),
+    (inj.questions || []).some((q) => q.type === "open") ? ewindowOf(inj.id) : 0);
+  /* Pemberitahuan sekali saat ruangan berpindah sementara unit ini belum
+     selesai. Tanpa ini perpindahan hanya terasa sebagai layar yang berubah
+     sendiri, dan peserta tidak tahu injectnya masih terbuka. */
+  const [moved, setMoved] = useState(null);
+  const stayRef = useRef(null);
+  useEffect(() => { stayRef.current = stay; }, [stay]);
+  const seenIdx = useRef(roomIdx);
+  const onCatchup = !!state?.catchup;
+  useEffect(() => {
+    const was = seenIdx.current;
+    seenIdx.current = roomIdx;
+    if (was === roomIdx) return;
+    /* Susulan adalah keputusan fasilitator untuk seluruh ruangan, jadi layar ini
+       mengikutinya tanpa menawar. */
+    if (onCatchup) return setStay(null);
+    /* Sudah bertahan di sebuah jendela yang masih hidup: perpindahan ruangan
+       berikutnya tidak boleh menarik layar ini ke inject lain. */
+    const held = stayRef.current;
+    if (held && carryMine.some((x) => String(x.id) === String(held))) return;
+    const left = carryMine.find((x) => x.idx === was);
+    setStay(left ? left.id : null);
+    if (left) setMoved({ from: left.inj.id, to: deck?.injects?.[roomIdx]?.id ?? "?" });
+  }, [roomIdx, carryMine, onCatchup, deck]);
+  /* Jendela yang tertinggal bisa mati sendiri saat waktunya habis. Kalau itu
+     terjadi, pemberitahuannya ikut hilang supaya tidak menunjuk ke inject yang
+     sudah tidak bisa diisi lagi. */
+  useEffect(() => {
+    if (moved && !carryMine.some((x) => String(x.inj.id) === String(moved.from))) setMoved(null);
+  }, [carryMine, moved]);
+
+  const viewIdx = stayOn ? stayOn.idx : roomIdx;
+  const phase = stayOn ? "open" : (state?.phase || "lobby");
+  const inject = deck?.injects?.[viewIdx];
+  /* Inject berganti: layar peserta mulai dari paling atas, supaya kondisi dan
+     pertanyaan baru langsung terlihat tanpa harus menggulir ke atas dulu. */
+  const injKey = inject ? String(inject.id) : "";
+  const lastInjKey = useRef(injKey);
+  useEffect(() => {
+    if (injKey && lastInjKey.current && injKey !== lastInjKey.current) window.scrollTo({ top: 0, behavior: "auto" });
+    if (injKey) lastInjKey.current = injKey;
+  }, [injKey]);
+  const openedNow = stayOn ? stayOn.at : state?.openedAt;
+  /* Susulan menerima jawaban pertama saja, jadi jawaban yang sudah masuk
+     ditampilkan terkunci, bukan seolah masih bisa diperbaiki. */
+  const frozenAll = !stayOn && !!state?.catchup;
   const mine = inject?.questions || [];
+  /* Kunci inject yang sedang berjalan. Nama ini dipakai situs render yang sudah
+     ada, jadi perpindahan ke simpanan per inject berhenti di satu baris. */
+  const key = (inject && keys[inject.id]) || {};
+  /* Inject yang pernah dibuka fasilitator dan memang menanyakan sesuatu ke unit
+     ini. Yang sedang berjalan tidak ikut, dan urutannya mengikuti deck. */
+  const idxNow = viewIdx;
+  const history = useMemo(() => {
+    if (!deck?.injects) return [];
+    const done = new Set((ran || []).map(String));
+    return deck.injects
+      .map((i, idx) => ({ ...i, idx }))
+      .filter((i) => i.idx !== idxNow && done.has(String(i.id)) && (i.questions || []).length > 0);
+  }, [deck, ran, idxNow]);
+  /* Untuk blok konteks, yang dipakai hanya inject terakhir sebelum yang sekarang. */
+  const prevInject = useMemo(() => {
+    const before = history.filter((i) => i.idx < idxNow);
+    return before.length ? before[before.length - 1] : null;
+  }, [history, idxNow]);
   /* Read the window the same way the server does, from the live `times` map, so
      the facilitator editing it mid-brief changes what this device shows. */
+  /* Jendela unit ini, dengan urutan yang sama seperti server: jam unit pada
+     inject ini, lalu jam inject, lalu default global. */
+  const myNum = (v) => (v === "" || v == null ? null : Number(v));
   const windowOf = (injId) => {
-    const v = times?.[injId];
-    if (v === "" || v == null) return Number(settings?.timeLimit ?? state?.limit ?? 0);
-    return Number(v);
+    const u = myNum(utimes?.[`${injId}::${me?.peran}`]);
+    if (u != null) return u;
+    const i = myNum(times?.[injId]);
+    if (i != null) return i;
+    return Number(settings?.timeLimit ?? state?.limit ?? 0);
   };
   const limit = inject ? windowOf(inject.id) : (state?.limit ?? 0);
   /* Esai punya jamnya sendiri, dibaca dengan urutan yang sama seperti server:
      override inject, lalu default esai, lalu jendela biasa. */
   const ewindowOf = (injId) => {
-    const v = etimes?.[injId];
-    const base = v !== "" && v != null ? Number(v)
+    const u = myNum(uetimes?.[`${injId}::${me?.peran}`]);
+    const i = u != null ? u : myNum(etimes?.[injId]);
+    const base = i != null ? i
       : settings?.essayLimit === "" || settings?.essayLimit == null
         ? windowOf(injId) : Number(settings.essayLimit);
     return base ? base + (Number(settings?.essayGrace) || 0) : base;
@@ -2142,8 +3344,8 @@ function Participant() {
   const elimit = inject ? ewindowOf(inject.id) : (state?.elimit ?? 0);
   const autoMode = settings?.mode === "auto";
   const runningNow = phase === "open" && !!me && !!deck;
-  const timeUp = useExpired(state?.openedAt, autoMode ? limit : 0, runningNow);
-  const essayUp = useExpired(state?.openedAt, autoMode ? elimit : 0, runningNow);
+  const timeUp = useExpired(openedNow, autoMode ? limit : 0, runningNow);
+  const essayUp = useExpired(openedNow, autoMode ? elimit : 0, runningNow);
   const iHaveEssay = mine.some((q) => q.type === "open");
   const iHaveChoice = mine.some((q) => q.type !== "open");
   /* Semua pertanyaan unit ini sudah terkunci padahal inject belum ditutup:
@@ -2250,8 +3452,42 @@ function Participant() {
             <small className="seatline">{t("satu kursi")}</small>
           </span>
         </>}
-        right={settings?.mode === "auto" && settings?.leaderboard && state?.keyShown
-          ? <span className="ptsbadge mono">{(me.total || 0).toLocaleString()}</span> : null} />
+        right={<>
+          {history.length > 0 && (
+            <button className="btn quiet pill" onClick={() => setHistOpen(true)}
+              title={t("Lihat inject yang sudah lewat")}>{t("Riwayat")}</button>
+          )}
+          {settings?.mode === "auto" && settings?.leaderboard && state?.keyShown
+            ? <span className="ptsbadge mono">{(me.total || 0).toLocaleString()}</span> : null}
+        </>} />
+      {histOpen && (
+        <HistoryPanel injects={history} answers={me.answers} keys={keys} pick={pick}
+          onClose={() => setHistOpen(false)} />
+      )}
+      {paused > 0 && (
+        <div className="pausebar" role="status">
+          <b>{t("Latihan dijeda.")}</b>{" "}
+          {t("Waktu berhenti dan jawaban belum bisa dikirim. Tunggu aba aba fasilitator.")}
+        </div>
+      )}
+
+      {moved && (
+        <div className="scrim mid" onClick={() => setMoved(null)}>
+          <aside className="panel ask" onClick={(e) => e.stopPropagation()} role="alertdialog"
+            aria-label={t("Ruangan berpindah inject")}>
+            <div className="phead">
+              <h2>{tf("Ruangan sudah lanjut ke inject {0}.", moved.to)}</h2>
+            </div>
+            <p className="owedwarn">
+              <b>{tf("Inject {0} Anda masih terbuka.", moved.from)}</b>{" "}
+              {t("Sisa waktunya tetap berjalan, jadi kerjakan sekarang juga kalau masih mau mengisinya. Kedua inject ada di baris pilihan tepat di bawah ini, dan Anda bisa berpindah bolak balik tanpa kehilangan apa pun.")}
+            </p>
+            <div className="surow">
+              <button className="btn wide" onClick={() => setMoved(null)}>{t("Mengerti")}</button>
+            </div>
+          </aside>
+        </div>
+      )}
       <main className="pmain">
         <div className="pinner">
           {phase === "lobby" && (
@@ -2262,6 +3498,62 @@ function Participant() {
             </div>
           )}
 
+          {/* ---- fasilitator sudah lanjut, unit ini belum selesai ----
+
+              Layar bertahan di inject lama supaya yang sedang diketik tidak
+              lenyap, dan kartu ini yang menawarkan pindah. Sisa waktunya nyata:
+              jamnya berjalan sejak inject itu dibuka, jadi tidak ada unit yang
+              memperoleh waktu tambahan dengan bertahan di sini. */}
+          {/* ---- dua inject terbuka sekaligus ----
+
+              Unit yang tertinggal tidak lagi harus memilih antara inject lama
+              dan inject baru. Keduanya berdiri di baris ini dengan jamnya
+              masing masing yang berjalan bersamaan, dan satu ketukan berpindah
+              di antaranya tanpa menghilangkan apa pun, karena yang diketik
+              disimpan per pertanyaan.
+
+              Dibuat sebagai baris tab, bukan dua panel bersebelahan, karena
+              peserta memegang ponsel: dua kolom pertanyaan di layar selebar itu
+              tidak terbaca, sementara dua jam yang terlihat sekaligus justru
+              yang dibutuhkan untuk memutuskan mana yang dikerjakan dulu. */}
+          {carryMine.length > 0 && phase !== "lobby" && (
+            <>
+              <div className="itabs" role="tablist" aria-label={t("Inject yang terbuka")}>
+                <button role="tab" aria-selected={!stayOn} onClick={() => setStay(null)}
+                  className={`itab ${stayOn ? "" : "on"}`}>
+                  <span className="ilab">{tf("Inject {0}", deck?.injects?.[roomIdx]?.id ?? "?")}</span>
+                  <small>{t("sedang berjalan")}</small>
+                  {autoMode && state?.phase === "open" && (
+                    <UnitClock openedAt={state?.openedAt} limit={tabLimit(deck?.injects?.[roomIdx])} />
+                  )}
+                </button>
+                {carryMine.map((x) => (
+                  <button key={x.id} role="tab" aria-selected={stayOn?.id === x.id}
+                    onClick={() => setStay(x.id)}
+                    className={`itab late ${stayOn?.id === x.id ? "on" : ""}`}>
+                    <span className="ilab">{tf("Inject {0}", x.inj.id)}</span>
+                    <small>{t("tertinggal")}</small>
+                    {autoMode && (
+                      <UnitClock openedAt={x.at} limit={tabLimit(x.inj)} />
+                    )}
+                  </button>
+                ))}
+              </div>
+              <p className="itabnote">
+                {stayOn
+                  ? tf("Anda sedang mengisi inject {0} yang tertinggal. Ruangan sudah membahas inject {1}.",
+                    stayOn.inj.id, deck?.injects?.[roomIdx]?.id ?? "?")
+                  : t("Inject yang tertinggal masih bisa dibuka lagi lewat baris di atas selama waktunya belum habis. Jawaban yang sudah terkirim tersimpan.")}
+              </p>
+            </>
+          )}
+          {!stayOn && state?.catchup && (
+            <div className="staycard back">
+              <b>{tf("Inject {0} dibuka kembali sebagai susulan.", inject?.id ?? "?")}</b>
+              <p>{t("Unit yang belum menjawab bisa mengisi sekarang dengan sisa waktunya. Jawaban yang sudah masuk terkunci dan tidak bisa diubah.")}</p>
+            </div>
+          )}
+
           {phase !== "lobby" && inject && (
             <>
               <div className="eyebrow">{inject.siklus} · {tf("Inject {0}", inject.id)}</div>
@@ -2269,6 +3561,15 @@ function Participant() {
                 <blockquote className="condition">
                   <span className="eyebrow">{t("Kondisi")}</span>{pick(inject.condition, inject.conditionAlt)}
                 </blockquote>
+              )}
+
+              {/* Konteks dari inject sebelumnya. Tertutup secara default supaya
+                  tidak merebut perhatian dari pertanyaan yang sedang berjalan,
+                  tapi ada di tempat yang sama tiap inject sehingga unit yang
+                  mencarinya tahu harus melihat ke mana. */}
+              {prevInject && phase !== "lobby" && (
+                <PrevContext inject={prevInject} answers={me.answers}
+                  keyMap={keys[prevInject.id] || {}} pick={pick} />
               )}
 
               {phase === "briefing" && (
@@ -2295,11 +3596,11 @@ function Participant() {
                   {autoMode && (limit > 0 || elimit > 0) && (
                     <div className="ringwrap">
                       {iHaveChoice && limit > 0 && (
-                        <Ring openedAt={state.openedAt} limit={limit} size="s150"
+                        <Ring openedAt={openedNow} limit={limit} size="s150"
                           cap={t(iHaveEssay ? "pilihan" : "sisa")} />
                       )}
                       {iHaveEssay && elimit > 0 && (
-                        <Ring openedAt={state.openedAt} limit={elimit} size="s150" cap={t("esai")} />
+                        <Ring openedAt={openedNow} limit={elimit} size="s150" cap={t("esai")} />
                       )}
                     </div>
                   )}
@@ -2330,12 +3631,22 @@ function Participant() {
                     const cur = ticks[q.qid] ?? sent?.picks ?? [];
                     /* Esai terkunci pada jam esai, sisanya pada jam pilihan. */
                     const qUp = q.type === "open" ? essayUp : timeUp;
+                    /* Susulan: jawaban yang sudah masuk terkunci, karena sejak
+                       inject ini ditinggalkan sudah ada yang terdengar di
+                       ruangan. Yang belum menjawab tetap bisa mengisi. */
+                    const curWin = stayOn ? carryWin[stayOn.id] : state?.win;
+                    const frozen = frozenAll && !!sent && !(curWin != null && sent.win === curWin);
+                    /* Saat latihan dijeda, tidak ada yang bisa dikirim. Server pun
+                       menolaknya, jadi tombol yang mati di sini hanya membuat
+                       penolakan itu terlihat sebelum peserta terlanjur menekan. */
+                    const shut = qUp || frozen || paused > 0;
                     const toggle = (i) => {
                       const next = cur.includes(i)
                         ? cur.filter((x) => x !== i)
                         : [...cur, i].sort((a, b) => a - b);
                       setTicks((m) => ({ ...m, [q.qid]: next }));
-                      send({ t: "answer", roomId: me.roomId, pid: me.pid, answers: { [q.qid]: next } });
+                      send({ t: "answer", roomId: me.roomId, pid: me.pid,
+                        injectId: inject.id, answers: { [q.qid]: next } });
                     };
                     return (
                       <div className="pq" key={q.qid}>
@@ -2351,20 +3662,21 @@ function Participant() {
                                 const o = optOf(i);
                                 const picked = isCheck ? cur.includes(i) : sent && sent.choice === i;
                                 const dim = isCheck
-                                  ? (qUp && !picked)
-                                  : ((sent || qUp) && !picked);
+                                  ? (shut && !picked)
+                                  : ((sent || shut) && !picked);
                                 return (
-                                  <button key={i} disabled={qUp}
+                                  <button key={i} disabled={shut}
                                     className={`opt ${picked ? "picked" : ""} ${dim ? "faded" : ""}`}
                                     style={{ "--c": o.c }}
                                     aria-pressed={isCheck ? picked : undefined}
                                     onClick={() => isCheck
                                       ? toggle(i)
-                                      : send({ t: "answer", roomId: me.roomId, pid: me.pid, answers: { [q.qid]: i } })}>
-                                    <span className="oglyph"><Glyph shape={o.shape} /></span>
+                                      : send({ t: "answer", roomId: me.roomId, pid: me.pid,
+                                        injectId: inject.id, answers: { [q.qid]: i } })}>
+                                    <span className="oglyph"><Mark plain={plainChoice(q)} i={i} /></span>
                                     <span className="otxt">{pick(c.text, c.alt)}</span>
-                                    {isCheck
-                                      ? <span className={`otick ${picked ? "on" : ""}`} aria-hidden="true">
+                                    {isCheck && (
+                                      <span className={`otick ${picked ? "on" : ""}`} aria-hidden="true">
                                         {picked && (
                                           <svg viewBox="0 0 24 24" width="11" height="11" fill="none"
                                             stroke="currentColor" strokeWidth="4" strokeLinecap="round" strokeLinejoin="round">
@@ -2372,19 +3684,20 @@ function Participant() {
                                           </svg>
                                         )}
                                       </span>
-                                      : <span className="oltr mono">{o.ltr}</span>}
+                                    )}
                                   </button>
                                 );
                               })}
                             </div>
-                            {qUp ? (
+                            {shut ? (
                               <div className="lockstamp">
                                 <svg viewBox="0 0 24 24" width="17" height="17" fill="none"
                                   stroke="currentColor" strokeWidth="2.4" strokeLinecap="round">
                                   <path d="M7 11V8a5 5 0 0110 0v3" />
                                   <rect x="4" y="11" width="16" height="9" rx="2.4" />
                                 </svg>
-                                {t("Waktu habis, jawaban terkunci")}
+                                {t(frozen ? "Jawaban unit Anda sudah masuk dan terkunci selama susulan"
+                                  : "Waktu habis, jawaban terkunci")}
                               </div>
                             ) : sent ? (
                               <>
@@ -2412,15 +3725,18 @@ function Participant() {
                           </>
                         ) : (
                           <>
-                            <textarea rows={5} placeholder={t("Tulis jawaban unit Anda")} disabled={qUp}
+                            <textarea rows={5} placeholder={t("Tulis jawaban unit Anda")} disabled={shut}
                               value={drafts[q.qid] ?? sent?.text ?? ""}
                               onChange={(e) => setDrafts((d) => ({ ...d, [q.qid]: e.target.value }))} />
-                            <button className="btn wide" disabled={qUp}
-                              onClick={() => send({ t: "answer", roomId: me.roomId, pid: me.pid, answers: { [q.qid]: drafts[q.qid] ?? "" } })}>
+                            <button className="btn wide" disabled={shut}
+                              onClick={() => send({ t: "answer", roomId: me.roomId, pid: me.pid,
+                                injectId: inject.id, answers: { [q.qid]: drafts[q.qid] ?? "" } })}>
                               {t(sent ? "Perbarui jawaban" : "Kirim jawaban")}
                             </button>
-                            {qUp
-                              ? <div className="lockstamp">{t("Waktu habis")}</div>
+                            {shut
+                              ? <div className="lockstamp">
+                                {t(frozen ? "Sudah masuk dan terkunci selama susulan" : "Waktu habis")}
+                              </div>
                               : sent && <p className="hint centre">{t("Terkirim. Masih bisa direvisi sampai jawaban ditutup.")}</p>}
                           </>
                         )}
@@ -2443,7 +3759,7 @@ function Participant() {
                           <div className="rescard miss" key={q.qid}>
                             <p className="qtext small">{pick(q.text, q.alt)}</p>
                             <p className="rline">{t("Tidak ada jawaban terkirim")}</p>
-                            {keyIdx && <KeyLine idx={keyIdx} text={optText(q, keyIdx) || (k.texts ? k.texts.join("; ") : k.text)} mine={false} />}
+                            {keyIdx && <KeyLine plain={plainChoice(q)} idx={keyIdx} text={optText(q, keyIdx) || (k.texts ? k.texts.join("; ") : k.text)} mine={false} />}
                           </div>
                         );
                       }
@@ -2486,7 +3802,7 @@ function Participant() {
                           <div className="verdict">
                             <span className="badge">
                               {!state?.keyShown
-                                ? <Glyph shape={optOf(mineIdx[0] ?? 0).shape} size={15} />
+                                ? <Mark plain={plainChoice(q)} i={mineIdx[0] ?? 0} size={15} />
                                 : a.correct
                                   ? <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
                                     strokeWidth="3.4" strokeLinecap="round" strokeLinejoin="round">
@@ -2519,9 +3835,9 @@ function Participant() {
                                 + (wrong ? tf(", ~{0}~ salah", wrong) : "")}</Rich></span>
                             )}
                           </div>
-                          <KeyLine idx={mineIdx} text={optText(q, mineIdx) || a.text} mine />
+                          <KeyLine plain={plainChoice(q)} idx={mineIdx} text={optText(q, mineIdx) || a.text} mine />
                           {keyIdx && !a.correct && (
-                            <KeyLine idx={keyIdx} text={optText(q, keyIdx) || (k.texts ? k.texts.join("; ") : k.text)} mine={false} />
+                            <KeyLine plain={plainChoice(q)} idx={keyIdx} text={optText(q, keyIdx) || (k.texts ? k.texts.join("; ") : k.text)} mine={false} />
                           )}
                         </div>
                       );
@@ -2552,11 +3868,11 @@ function Participant() {
   );
 }
 
-const KeyLine = ({ idx, text, mine }) => {
+const KeyLine = ({ idx, text, mine, plain }) => {
   const list = idx || [];
   if (!list.length) return null;
   const many = list.length > 1;
-  const names = list.map((i) => optOf(i).name).join(", ");
+  const names = list.map((i) => (plain ? optOf(i).ltr : optOf(i).name)).join(", ");
   return (
     <div className="keyline">
       <span className="kglyphs">
@@ -2564,7 +3880,7 @@ const KeyLine = ({ idx, text, mine }) => {
           const o = optOf(i);
           return (
             <span key={i} className="kglyph" style={{ "--c": o.c }}>
-              <Glyph shape={o.shape} size={11} />
+              <Mark plain={plain} i={i} size={11} />
             </span>
           );
         })}
@@ -2579,6 +3895,43 @@ const KeyLine = ({ idx, text, mine }) => {
 
 /* ============================= PROJECTOR ============================= */
 
+/* Daftar pertanyaan di proyektor. Dipakai dua kali, untuk inject yang sedang
+   berjalan dan untuk rekap inject lama, jadi hitungan suara dan kunci datang
+   sebagai argumen, bukan dibaca dari fase. */
+function ProjQuestions({ questions, keyMap, people, showCounts, hl }) {
+  return (
+    <>
+      {questions.map((q) => {
+        const k = keyMap?.[q.qid];
+        return (
+          <div className="projq" key={q.qid}>
+            <Dual className="projqtext" text={q.text} alt={q.alt} />
+            <p className="projtype">{t(TYPE_LABEL[kindOf(q)])}</p>
+            {q.choices?.length > 0 && (
+              <div className="projopts">
+                {q.choices.map((c, i) => {
+                  const o = optOf(i);
+                  const isKey = !!k && (k.is || [k.i]).includes(i);
+                  const n = showCounts
+                    ? people.filter((p) => picksOf(p.answers?.[q.qid]).includes(i)).length : null;
+                  return (
+                    <div key={i} style={{ "--c": o.c }}
+                      className={`projopt ${isKey ? "key" : ""}`}>
+                      <span className="oglyph"><Mark plain={plainChoice(q)} i={i} size={15} /></span>
+                      <Dual tag="span" className="otxt" text={c.text} alt={c.alt} />
+                      {n != null && <span className="on mono">{n}</span>}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 /* /screen#<roomId>. Read-only: condition, question, option shapes, a clock
    you can read from the back of the room, and the join codes. Never the
    facilitator's controls, notes or unit scores. */
@@ -2589,7 +3942,12 @@ function Screen() {
   const [state, setState] = useState(null);
   const [settings, setSettings] = useState(null);
   const [people, setPeople] = useState([]);
-  const [key, setKey] = useState({});
+  /* Kunci per inject, supaya rekap inject lama tetap bisa menampilkannya. */
+  const [keys, setKeys] = useState({});
+  /* Nomor inject yang sedang dilempar fasilitator ke layar ini, atau null. */
+  const [recap, setRecap] = useState(null);
+  const [pausedOn, setPausedOn] = useState(false);
+  const [hl, setHl] = useState(null);   // sorotan pilihan dari fasilitator
 
   /* Proyektor menampilkan kedua bahasa bertumpuk lewat Dual: satu layar untuk
      seluruh ruangan, jadi tidak ada satu bahasa yang harus dipilih. */
@@ -2597,13 +3955,18 @@ function Screen() {
   const onMsg = useCallback((m) => {
     if (m.t === "screened") {
       setDeck(m.deck); setCodes(m.codes); setState(m.state); setSettings(m.settings);
+      if (m.keys) setKeys(m.keys);
+      setPauseMark(m.paused || 0); setPausedOn(!!m.paused);
+      setRecap(m.recap ?? null); setHl(m.hl || null);
     } else if (m.t === "state") {
       setState({ activeIdx: m.activeIdx, phase: m.phase, openedAt: m.openedAt,
-        limit: m.limit, keyShown: !!m.keyShown });
-      if (!m.keyShown) setKey({});
+        limit: m.limit, keyShown: !!m.keyShown, catchup: !!m.catchup });
+      setPauseMark(m.paused || 0); setPausedOn(!!m.paused);
     } else if (m.t === "roster") setPeople(m.people || []);
+    else if (m.t === "recap") setRecap(m.injectId ?? null);
+    else if (m.t === "hl") setHl(m.hl || null);
     else if (m.t === "settings") setSettings(m.settings);
-    else if (m.t === "key") setKey(m.key || {});
+    else if (m.t === "key") setKeys((prev) => ({ ...prev, [m.injectId]: m.key || {} }));
     else if (m.t === "time") noteTimeSample(m.c, m.s);
     else if (m.t === "gone" || m.t === "ended") { setDeck(null); setState(null); }
   }, []);
@@ -2636,27 +3999,54 @@ function Screen() {
   const phase = state.phase;
   const seatOf = (peran) => people.find((p) => p.peran === peran);
   const shown = phase === "lobby" ? [] : (inject?.questions || []);
+  const key = (inject && keys[inject.id]) || {};
+  /* Inject lama yang sedang dilempar fasilitator ke layar ini. Selama ada, dia
+     menggantikan seluruh badan layar, termasuk saat ruangan masih di fase
+     menunggu, supaya pembahasan tidak terpotong tampilan ruang tunggu. */
+  const recapInject = recap == null ? null
+    : deck.injects.find((i) => String(i.id) === String(recap)) || null;
 
   return (
     <div className="screen">
       <div className="projtop striped">
         <BrandLogo className="big" />
         <div>
-          <p className="eyebrow">{inject?.siklus}</p>
-          <h1>{tf("Inject {0}", inject?.id)}</h1>
+          <p className="eyebrow">{(recapInject || inject)?.siklus}</p>
+          <h1>{tf("Inject {0}", (recapInject || inject)?.id)}</h1>
         </div>
         <span className="projlang"><LangToggle /></span>
-        <span className={`projphase ${phase}`}>
-          <span className="pulse" />
-          {t(phase === "lobby" ? "Menunggu"
-            : phase === "briefing" ? "Baca skenario"
-              : phase === "open" ? "Sedang menjawab"
-                : state.keyShown ? "Kunci jawaban" : "Diskusi")}
-        </span>
+        {recapInject ? (
+          <span className="projphase recapmark">
+            {t("Rekap inject sebelumnya")}
+          </span>
+        ) : (
+          <span className={`projphase ${pausedOn ? "paused" : phase}`}>
+            <span className="pulse" />
+            {pausedOn ? t("Dijeda")
+              : state.catchup && phase === "open" ? t("Susulan, sisa waktu")
+              : t(phase === "lobby" ? "Menunggu"
+                : phase === "briefing" ? "Baca skenario"
+                  : phase === "open" ? "Sedang menjawab"
+                    : state.keyShown ? "Kunci jawaban" : "Diskusi")}
+          </span>
+        )}
       </div>
 
       <div className="projbody">
-        {phase === "lobby" ? (
+        {recapInject ? (
+          /* Rekap: kondisi dan pertanyaan inject lama, dengan hitungan suara dan
+             kunci kalau kuncinya memang sudah pernah dibuka untuk inject itu. */
+          <div className="projmid">
+            <div className="projleft">
+              {recapInject.condition && (
+                <Dual className="projcond" text={recapInject.condition}
+                  alt={recapInject.conditionAlt} />
+              )}
+              <ProjQuestions questions={recapInject.questions || []}
+                keyMap={keys[recapInject.id] || {}} people={people} showCounts hl={hl} />
+            </div>
+          </div>
+        ) : phase === "lobby" ? (
           <div className="projlobby">
             <h2>{t("Masukkan kode unit Anda")}</h2>
             <p className="muted">{t("Satu perangkat per unit bisnis.")}</p>
@@ -2684,32 +4074,8 @@ function Screen() {
               {inject?.condition && (
                 <Dual className="projcond" text={inject.condition} alt={inject.conditionAlt} />
               )}
-              {shown.map((q) => {
-                const k = key[q.qid];
-                return (
-                  <div className="projq" key={q.qid}>
-                    <Dual className="projqtext" text={q.text} alt={q.alt} />
-                    <p className="projtype">{t(TYPE_LABEL[kindOf(q)])}</p>
-                    {q.choices?.length > 0 && (
-                      <div className="projopts">
-                        {q.choices.map((c, i) => {
-                          const o = optOf(i);
-                          const isKey = !!k && (k.is || [k.i]).includes(i);
-                          const n = phase === "revealed"
-                            ? people.filter((p) => picksOf(p.answers?.[q.qid]).includes(i)).length : null;
-                          return (
-                            <div key={i} className={`projopt ${isKey ? "key" : ""}`} style={{ "--c": o.c }}>
-                              <span className="oglyph"><Glyph shape={o.shape} size={15} /></span>
-                              <Dual tag="span" className="otxt" text={c.text} alt={c.alt} />
-                              {n != null && <span className="on mono">{n}</span>}
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+              <ProjQuestions questions={shown} keyMap={key} people={people} hl={hl}
+                showCounts={phase === "revealed"} />
             </div>
             {phase === "open" && state.limit > 0 && settings?.mode === "auto" && (
               <Ring openedAt={state.openedAt} limit={state.limit} size="s220" cap={t("sisa")} />
@@ -3150,6 +4516,11 @@ html,body{background:var(--ink)}
 /* ---------- header ---------- */
 .bar{display:flex;align-items:center;gap:14px;padding:10px 16px;min-height:62px;background:var(--slab);
   border-bottom:1px solid var(--edge2);position:sticky;top:0;z-index:10;flex-wrap:wrap}
+/* Pita jeda menempel tepat di bawah bilah atas dan ikut menggulir bersamanya,
+   jadi keadaan "sedang dijeda" tidak pernah hilang dari pandangan. */
+.pausebar{position:sticky;top:62px;z-index:9;padding:9px 16px;font-size:12.5px;line-height:1.5;
+  color:var(--warn);background:var(--warn-soft);border-bottom:1px solid var(--edge2)}
+.pausebar b{font-weight:800}
 .brand{display:flex;align-items:center;gap:11px;font-size:14px;min-width:0}
 .wordmark{font-family:var(--disp);font-weight:800;font-size:17px;letter-spacing:-.035em}
 .barright{margin-left:auto;display:flex;align-items:center;gap:8px;font-size:12px;color:var(--faint);flex-wrap:wrap}
@@ -3442,6 +4813,9 @@ html,body{background:var(--ink)}
 .vrow.correct .vtrack{box-shadow:inset 0 0 0 2px var(--live)}
 .vrow.correct .vlabel{color:var(--live);font-weight:600}
 .vrow.correct .vn{color:var(--live)}
+.vrow.clickable{cursor:pointer}
+.wrongmark{display:inline-block;margin-left:8px;font-size:10.5px;font-weight:700;letter-spacing:.04em;text-transform:uppercase;border-radius:20px;padding:2px 8px;vertical-align:middle;text-decoration:none}
+.wrongmark{background:#E5484D;color:#fff}
 .vn{font-size:15px;font-weight:700;text-align:right;color:var(--dim);line-height:1.15;
   align-self:center}
 .vn em{display:block;font-style:normal;font-family:var(--body);font-size:9px;font-weight:700;
@@ -3498,6 +4872,178 @@ html,body{background:var(--ink)}
   position:relative;z-index:31;
   border-left:1px solid var(--edge2);box-shadow:var(--shadow)}
 .phead{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+/* Peringatan berdiri di tengah layar, bukan menempel di tepi seperti panel
+   lain, supaya tidak bisa terlewat betapapun halaman sedang digulir. */
+.scrim.mid{justify-content:center;align-items:center;background:rgba(10,9,6,.62)}
+.panel.ask{width:min(560px,calc(100% - 32px));height:auto;max-height:86vh;border-radius:16px;
+  border:1px solid var(--edge2);padding:20px 22px 18px}
+.panel.ask .phead h2{font-size:18px;line-height:1.3}
+.panel.ask .owedwarn{margin:10px 0 2px;font-size:13px;line-height:1.6;color:var(--warn)}
+/* ---------- panel rekap inject ---------- */
+/* ---------- konteks inject sebelumnya di layar peserta ---------- */
+.prevctx{background:var(--slab);box-shadow:inset 0 0 0 1px var(--edge2);border-radius:14px;
+  margin-bottom:14px;overflow:hidden}
+.pcbtn{width:100%;display:flex;align-items:center;gap:10px;padding:10px 14px;text-align:left}
+.pcbtn .lab{flex:1;font-size:11px;font-weight:800;letter-spacing:.11em;text-transform:uppercase;
+  color:var(--faint)}
+.pcmore{font-size:12px;font-weight:600;color:var(--signal-text);flex:none}
+.pcbody{padding:0 14px 13px;display:flex;flex-direction:column;gap:11px}
+.pccond{font-size:12.5px;line-height:1.5;color:var(--dim);white-space:pre-line;
+  border-left:2px solid var(--edge);padding-left:10px}
+.pastq{background:var(--ink);border-radius:11px;padding:10px 12px;
+  display:flex;flex-direction:column;gap:5px;border-left:3px solid var(--edge)}
+.pastq.ok{border-left-color:var(--live)}
+.pastq.part{border-left-color:var(--warn)}
+.pastq.no{border-left-color:var(--wrong)}
+.pastq.miss{border-left-color:var(--faint)}
+.pqq{font-size:13px;font-weight:600;line-height:1.35;white-space:pre-line}
+.pqa,.pqk,.pqn{font-size:12.5px;line-height:1.45;color:var(--dim);white-space:pre-line}
+.pqk{color:var(--live)}
+.pqa .lab,.pqk .lab,.pqn .lab{display:block;font-size:9.5px;font-weight:800;letter-spacing:.11em;
+  text-transform:uppercase;color:var(--faint);margin-bottom:2px}
+
+/* ---- susulan: peringatan fasilitator dan daftar inject yang tertinggal ---- */
+/* Empat kolom tetap: kotak pilihan, labelnya, kotak esai, labelnya. Unit yang
+   tidak punya salah satu jenis mengisi dua kolomnya dengan slot kosong, supaya
+   kotak isian tetap sejajar antar baris dan mudah dibandingkan sekilas. */
+.tset{display:grid;grid-template-columns:72px 52px 72px 52px;gap:6px;
+  align-items:center;margin-left:auto}
+.tset input{width:100%;font-family:var(--mono);text-align:center;padding:5px 6px}
+/* Panah naik turun bawaan peramban memakan ruang yang dibutuhkan tiga angka di
+   kotak sesempit ini, dan angkanya diketik, bukan dinaikkan satu satu. */
+.tset input::-webkit-outer-spin-button,
+.tset input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
+.tset input{appearance:textfield;-moz-appearance:textfield}
+.tset .unit{font-size:11px;color:var(--faint)}
+.tslot{display:block}
+.tclock{font-size:13px;font-weight:700;min-width:54px;text-align:right;
+  font-variant-numeric:tabular-nums}
+.tclock.urgent{color:var(--warn)}
+.tclock.done{color:var(--faint)}
+.tclock.none{font-size:11.5px;font-weight:600;color:var(--faint);min-width:54px}
+.taddslot{min-width:184px;display:flex;justify-content:flex-end;align-items:center;gap:5px}
+.tadd{padding:3px 9px;font-size:11.5px}
+/* Kotak sisa waktu saat berjalan. Bayangan angkanya adalah sisa saat ini, jadi
+   fasilitator bisa membacanya tanpa mengetik apa pun. */
+/* Jam baca dan jam diskusi. Angkanya cukup besar untuk dibaca sekilas dari
+   samping laptop, dan berubah ke warna peringatan saat target terlewati. */
+.ptimer{display:inline-flex;align-items:center;gap:10px;flex-wrap:wrap;
+  padding:8px 12px;border-radius:14px;background:var(--slab);
+  box-shadow:inset 0 0 0 1px var(--edge2)}
+.ptimer .plab{font-size:10.5px;font-weight:800;letter-spacing:.1em;text-transform:uppercase;
+  color:var(--faint)}
+.ptimer b{font-size:22px;font-weight:800;letter-spacing:-.02em;font-variant-numeric:tabular-nums;
+  color:var(--txt)}
+.ptimer small{font-size:11.5px;color:var(--faint)}
+.ptimer .ptgt{display:inline-flex;gap:4px}
+.ptimer .ptgt .btn{padding:2px 8px;font-size:11px}
+.ptimer .ptgt .btn.on{background:var(--signal);color:var(--signal-ink);box-shadow:none}
+.ptimer.over{box-shadow:inset 0 0 0 1.5px var(--warn-edge);background:var(--warn-soft)}
+.ptimer.over b,.ptimer.over small{color:var(--warn)}
+.tlivebox{position:relative;display:inline-flex;align-items:center;gap:6px}
+.tlive{width:74px;padding:3px 6px;font-size:12px;text-align:right;
+  font-variant-numeric:tabular-nums}
+.tlive::placeholder{color:var(--faint);opacity:1}
+.tlivesuf{font-size:10px;font-weight:700;color:var(--faint);
+  pointer-events:none;white-space:nowrap}
+/* Unit yang sudah selesai: kotak dan tombolnya tetap di tempatnya, hijau dan
+   mati, jadi lebar barisnya tidak berubah saat sebuah unit mengirim jawaban. */
+.tlivebox.done .tlive{color:var(--live);border-color:var(--live-edge);
+  background:var(--live-soft);opacity:1;cursor:default}
+.tlivebox.done .tlive::placeholder{color:var(--live);opacity:.85}
+.tlivebox.done .tlivesuf{color:var(--live);opacity:.8}
+.tadd.done{color:var(--live);border-color:var(--live-edge);background:var(--live-soft);
+  opacity:1;cursor:default}
+.tstate{min-width:112px;text-align:right}
+.tracker.briefing .tname{flex:1}
+.tracker.briefing .tclock{margin-left:auto}
+@media (max-width:720px){
+  .trow{flex-wrap:wrap;gap:8px}
+  .tstate{min-width:0;margin-left:auto}
+  .tset{width:100%;margin-left:0;grid-template-columns:68px 50px 68px 50px}
+  .tname{flex:1 1 100%}
+}
+.build.mismatch{color:var(--warn);font-weight:700}
+.owednow{margin:22px 0 0;font-size:12.5px;font-weight:700;letter-spacing:-.01em}
+.owednow.wait{color:var(--warn)}
+.owednow.done{color:var(--faint)}
+.owedwarn{flex:1 1 100%;order:-1;font-size:12.5px;line-height:1.55;color:var(--warn);
+  background:var(--warn-soft);box-shadow:inset 0 0 0 1px var(--warn-edge);
+  border-radius:12px;padding:10px 12px}
+.owedwarn b{font-weight:800}
+.hint.bad{color:var(--warn);background:var(--warn-soft);border-radius:10px;padding:8px 10px}
+.hint.on{color:var(--signal-text);background:var(--signal-soft);border-radius:10px;padding:8px 10px}
+.susullist{list-style:none;margin:16px 0 0;padding:0;display:flex;flex-direction:column;gap:8px}
+.susullist li{background:var(--slab);box-shadow:inset 0 0 0 1px var(--edge2);border-radius:14px;
+  padding:11px 12px;display:flex;flex-direction:column;gap:9px;align-items:flex-start}
+.suhead{display:flex;align-items:baseline;gap:9px;flex-wrap:wrap;width:100%}
+.suhead b{font-family:var(--disp);font-size:14px;font-weight:800;letter-spacing:-.02em}
+.suhead small{font-size:11px;color:var(--faint);flex:1;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+.suleft{font-size:11.5px;color:var(--warn);font-weight:700}
+.suunits{display:flex;gap:6px;flex-wrap:wrap}
+.suask{width:100%;background:var(--warn-soft);box-shadow:inset 0 0 0 1px var(--warn-edge);
+  border-radius:12px;padding:10px 12px}
+.suask p{margin:0;font-size:12.5px;line-height:1.55;color:var(--warn)}
+.surow{display:flex;gap:8px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap}
+
+/* ---- peserta: inject lama yang masih terbuka untuk unit ini ---- */
+.staycard{background:var(--warn-soft);box-shadow:inset 0 0 0 1px var(--warn-edge);
+  border-radius:16px;padding:14px 15px;margin:0 0 18px}
+.staycard b{display:block;font-family:var(--disp);font-size:15px;font-weight:800;
+  letter-spacing:-.02em;color:var(--warn)}
+.staycard p{margin:7px 0 12px;font-size:13px;line-height:1.55;color:var(--dim)}
+.staycard.back{background:var(--slab);box-shadow:inset 0 0 0 1px var(--edge2)}
+.staycard.back b{color:var(--ink)}
+.staycard.back p{margin-bottom:10px}
+
+/* Baris tab inject di layar peserta. Dua jendela yang terbuka berdiri
+   bersebelahan dengan jamnya masing masing, jadi peserta melihat sisa waktu
+   keduanya tanpa berpindah dulu. */
+.itabs{display:flex;gap:8px;margin:0 0 10px;overflow-x:auto;-webkit-overflow-scrolling:touch}
+.itab{flex:1 1 0;min-width:148px;display:flex;flex-direction:column;align-items:flex-start;
+  gap:2px;padding:10px 12px;border-radius:14px;text-align:left;
+  background:var(--slab);box-shadow:inset 0 0 0 1px var(--edge2)}
+.itab .ilab{font-family:var(--disp);font-size:14px;font-weight:800;letter-spacing:-.02em;
+  color:var(--dim)}
+.itab small{font-size:10.5px;font-weight:800;letter-spacing:.09em;text-transform:uppercase;
+  color:var(--faint)}
+.itab .tclock{margin-top:3px;font-size:13px}
+.itab.on{background:var(--live-soft);box-shadow:inset 0 0 0 1.5px var(--live-edge)}
+.itab.on .ilab{color:var(--txt)}
+.itab.late{box-shadow:inset 0 0 0 1px var(--warn-edge);background:var(--warn-soft)}
+.itab.late .ilab,.itab.late small{color:var(--warn)}
+.itab.late.on{box-shadow:inset 0 0 0 1.5px var(--warn)}
+.itabnote{margin:0 0 16px;font-size:12px;line-height:1.55;color:var(--faint)}
+
+.recaplist{list-style:none;margin:16px 0 0;padding:0;display:flex;flex-direction:column;gap:8px}
+.recaplist li{background:var(--slab);box-shadow:inset 0 0 0 1px var(--edge2);border-radius:14px;
+  padding:10px 12px}
+.recaplist li.open{box-shadow:inset 0 0 0 1px var(--edge)}
+.rchead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.rctitle{flex:1;min-width:0;display:flex;align-items:baseline;gap:9px;text-align:left}
+.rctitle b{font-family:var(--disp);font-size:14px;font-weight:800;letter-spacing:-.02em}
+.rctitle small{font-size:11px;color:var(--faint);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.recaplist .btn.on{background:var(--signal);color:var(--signal-ink)}
+.rcbody{margin-top:11px;padding-top:11px;border-top:1px solid var(--edge2);
+  display:flex;flex-direction:column;gap:14px}
+.rccond{margin:0;font-size:12.5px;line-height:1.5;color:var(--dim);white-space:pre-line;
+  border-left:2px solid var(--edge);padding-left:10px}
+.rcq{display:flex;flex-direction:column;gap:6px}
+.rcpunit{display:flex;align-items:center;gap:7px;font-size:11px;font-weight:700;color:var(--faint)}
+.rcqtext{font-size:13px;font-weight:600;line-height:1.35;white-space:pre-line}
+.rckey{font-size:12px;color:var(--live);line-height:1.4}
+.rckey .lab{font-size:9.5px;font-weight:800;letter-spacing:.11em;text-transform:uppercase;
+  color:var(--faint);margin-right:7px}
+.rcans{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:4px}
+.rcans li{display:flex;align-items:baseline;gap:10px;font-size:12.5px;line-height:1.4;
+  background:var(--ink);border-radius:9px;padding:6px 9px}
+.rcans li.ok{color:var(--live)}
+.rcans li.part{color:var(--warn)}
+.rcans li.no{color:var(--wrong)}
+.rcans li.none{color:var(--faint);font-style:italic}
+.rcatext{flex:1;min-width:0;overflow-wrap:anywhere;white-space:pre-line}
+.rcapts{font-weight:700;flex:none}
 
 /* ---------- participant ---------- */
 .pmain{display:flex;justify-content:center;padding:20px 16px 80px}
@@ -3604,10 +5150,16 @@ html,body{background:var(--ink)}
   border-bottom:1px solid var(--edge2)}
 .projtop h1{font-size:26px;margin:2px 0 0}
 .projlang{margin-left:auto}
+/* Penanda rekap di proyektor. Warnanya sengaja berbeda dari fase mana pun,
+   supaya ruangan tidak mengira ini inject yang sedang berjalan. */
+.projphase.recapmark{background:var(--signal);color:var(--signal-ink);
+  border-radius:20px;padding:6px 14px;letter-spacing:.1em}
 .projphase{display:flex;align-items:center;gap:10px;font-size:13px;font-weight:800;
   letter-spacing:.14em;text-transform:uppercase;color:var(--live)}
 .projphase .pulse{margin:0;width:12px;height:12px}
 .projphase.revealed{color:var(--signal-text)}
+.projphase.paused{color:var(--warn)}
+.projphase.paused .pulse{animation:none;background:var(--warn)}
 .projbody{flex:1;display:flex;flex-direction:column;gap:24px;padding:30px 38px 34px}
 .projlobby{text-align:center;padding:5vh 0 0}
 .projlobby h2{font-size:40px}
@@ -3642,6 +5194,23 @@ html,body{background:var(--ink)}
 .projopt .otxt{font-size:17px}
 .projopt .on{margin-left:auto;font-size:19px;font-weight:700;color:var(--dim)}
 .projopt.key .on{color:var(--live)}
+.rolerule.clickable{cursor:pointer}
+.rolerule.sorot{background:rgba(255,198,0,.14);box-shadow:inset 0 0 0 2px #FFC600;border-radius:10px;
+  padding:8px 10px;border-bottom-color:transparent}
+.rolegroup.sorot .qcard{box-shadow:inset 0 0 0 1px var(--edge2),0 0 0 2px rgba(255,198,0,.35)}
+.rolegroup{scroll-margin-top:136px}
+.rolerule.wrongunit{box-shadow:inset 0 0 0 2px #E5484D;border-radius:10px;padding:8px 10px;
+  border-bottom-color:transparent;background:rgba(229,72,77,.10)}
+.rolerule.sorot.wrongunit{box-shadow:inset 0 0 0 2px #E5484D,inset 0 0 0 4px #FFC600}
+.rolerule .wrongmark{margin-left:auto;font-size:10px;letter-spacing:.06em;padding:3px 9px}
+.rolerule .sorotdot + .wrongmark{margin-left:8px}
+.sorotdot{width:13px;height:13px;border-radius:50%;background:#FFC600;margin-left:auto;flex:none;
+  box-shadow:0 0 0 3px rgba(255,198,0,.22)}
+.rolegroup.flash .rolerule{animation:unitflash .9s ease-out}
+@keyframes unitflash{0%,35%{filter:brightness(1.45)}100%{filter:none}}
+.sorotmark{display:inline-block;margin-left:auto;font-size:10px;font-weight:800;letter-spacing:.06em;
+  text-transform:uppercase;border-radius:20px;padding:3px 9px;background:#FFC600;color:#17160F}
+.ltr{display:inline-grid;place-items:center;font-weight:800;line-height:1;border-radius:7px;box-shadow:inset 0 0 0 1.5px currentColor;flex:none}
 .projstrip{display:flex;gap:9px;flex-wrap:wrap;align-items:center;border-top:1px solid var(--edge2);
   padding-top:18px;margin-top:auto}
 .projstrip .lab{font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--faint);font-weight:800}
@@ -3760,6 +5329,95 @@ html,body{background:var(--ink)}
    tidak pernah membuat layar kosong. Penanda {0} adalah sisipan angka atau
    nama, *tebal*, ~angka~ dan `kode` adalah potongan yang diberi gaya. */
 const EN = {
+  /* b46: jeda jam, peringatan yang berdiri di tengah layar, dan dua inject
+     terbuka sekaligus di perangkat peserta. */
+  "Jeda": "Pause",
+  "Lanjutkan": "Resume",
+  "Hentikan sementara jam semua unit": "Stop every unit's clock for now",
+  "Jalankan lagi jam semua unit": "Start every unit's clock again",
+  "Latihan dijeda.": "The exercise is paused.",
+  "Semua jam berhenti, termasuk jendela susulan, dan jawaban tidak bisa dikirim sampai dilanjutkan.": "Every clock has stopped, catch-up windows included, and no answer can be sent until you resume.",
+  "Waktu berhenti dan jawaban belum bisa dikirim. Tunggu aba aba fasilitator.": "The clock has stopped and answers cannot be sent yet. Wait for the facilitator.",
+  "Latihan sedang dijeda, jawaban belum bisa dikirim.": "The exercise is paused, so answers cannot be sent yet.",
+  "Dijeda": "Paused",
+  "Tutup waktu menjawab": "Close the answering window",
+  "Pindah inject": "Move to another inject",
+  "Sisa waktu mereka {0} dan tidak hangus. Inject ini tetap terbuka di perangkat mereka, berdampingan dengan inject yang baru.": "They have {0} left and it is not forfeited. This inject stays open on their device, alongside the new one.",
+  "Sisa waktu {0} dalam detik": "Time left for {0}, in seconds",
+  "Sisa waktu {0}. Ketik angka untuk menyetel sisanya, atau -30 dan +30 untuk menggeser. Enter untuk menerapkan.": "Time left for {0}. Type a number to set the time left, or -30 and +30 to shift it. Enter applies it.",
+  "dtk": "sec",
+  "Waktu baca": "Reading time",
+  "Lama diskusi": "Discussion time",
+  "lewat {0}": "{0} over",
+  "dari {0}": "of {0}",
+  "Pasang target supaya jamnya memberi tanda saat terlewati. Tekan lagi untuk melepasnya.": "Set a target so the clock flags it when passed. Press again to clear it.",
+  "Buka jawaban hanya setelah waktu habis": "Open answers only once time runs out",
+  "Mematikan tombol Buka jawaban selama masih ada sisa waktu, supaya tidak terpencet di tengah unit yang sedang mengetik. Kalau dibiarkan mati, tombolnya tetap bisa ditekan tapi memunculkan peringatan dulu.": "Disables the Open answers button while time is left, so it cannot be hit while a unit is still typing. Left off, the button still works but asks first.",
+  "Masih tersisa {0}. Pengaturan menahan tombol ini sampai waktunya habis.": "{0} still left. Settings hold this button until time runs out.",
+  "Kurangi": "Take off",
+  "Mengurangi kedua jam": "Takes time off both clocks",
+  "Mengurangi waktu menjawab": "Takes time off the answering window",
+  "Contohnya berisi lima inject dan enam unit, dan sengaja melewati setiap keadaan yang bisa muncul saat latihan sungguhan: jam yang berbeda antar unit, unit yang jendelanya habis lebih dulu lalu tertinggal, esai dengan jamnya sendiri, bobot bertingkat lewat bintang maupun kurung siku, inject yang memakai jam bawaan, inject tanpa batas waktu, inject yang hanya menanyai satu unit, dan satu inject dua bahasa.": "The sample holds five injects and six units, and deliberately walks through every situation a real exercise can produce: units on different clocks, a unit whose window closes first and is left behind, an essay on its own clock, tiered weights written with stars and with brackets, an inject on the default clock, an inject with no time limit, an inject that asks a single unit, and one inject in two languages.",
+  "{0} sudah mengirim jawabannya, jendelanya tidak diubah lagi.": "{0} has sent its answer, so its window is no longer changed.",
+  "Kurangi satu menit untuk {0} saja": "Take one minute off {0} alone",
+  "Ruangan berpindah inject": "The room moved to another inject",
+  "Inject {0} Anda masih terbuka.": "Your inject {0} is still open.",
+  "Sisa waktunya tetap berjalan, jadi kerjakan sekarang juga kalau masih mau mengisinya. Kedua inject ada di baris pilihan tepat di bawah ini, dan Anda bisa berpindah bolak balik tanpa kehilangan apa pun.": "Its clock keeps running, so fill it in now if you still want to. Both injects sit in the row just below, and you can move between them without losing anything.",
+  "Mengerti": "Got it",
+  "Inject yang terbuka": "Injects open to you",
+  "sedang berjalan": "running now",
+  "tertinggal": "left behind",
+  "Anda sedang mengisi inject {0} yang tertinggal. Ruangan sudah membahas inject {1}.": "You are filling in inject {0}, the one you were left behind on. The room has moved to inject {1}.",
+  "Inject yang tertinggal masih bisa dibuka lagi lewat baris di atas selama waktunya belum habis. Jawaban yang sudah terkirim tersimpan.": "The inject you were left behind on can be reopened from the row above while its time lasts. Answers already sent are kept.",
+  /* ---- waktu per unit ---- */
+  "detik": "seconds",
+  "Waktu pilihan {0}": "Choice time for {0}",
+  "Waktu esai {0}": "Essay time for {0}",
+  "Tambah satu menit untuk {0} saja": "Add one minute for {0} only",
+  "Waktu per unit": "Per unit time",
+  "Sembunyikan waktu per unit": "Hide per unit time",
+  " · {0} disetel": " · {0} set",
+  "Kosongkan berarti unit itu mengikuti waktu inject. Angka di sini hanya berlaku untuk inject ini, dan skor tiap unit dihitung terhadap jendelanya sendiri.": "Left empty, that unit follows the inject's time. Numbers here apply to this inject only, and each unit is scored against its own window.",
+  /* ---- susulan ---- */
+  " · server {0}": " · server {0}",
+  "Versi server berbeda dari versi tampilan": "The server version differs from the interface version",
+  "Tidak ada inject yang menunggu. Sebuah inject masuk ke daftar ini kalau waktu menjawabnya pernah dibuka, lalu ditinggalkan sementara masih ada unit yang belum mengirim jawaban, jendelanya masih menyisakan waktu, dan kuncinya belum dibacakan. Jendela yang sudah habis terpakai tidak muncul di sini, karena tidak ada sisa waktu untuk disusulkan.": "Nothing is waiting. An inject enters this list if its answer window was opened, then left behind while some unit had not sent an answer, its window still has time left, and its key has not been read out. A window that has been fully used up does not appear here, because there is no remaining time to catch up with.",
+  "Semua unit sudah mengirim jawaban.": "Every unit has sent an answer.",
+  "Belum menjawab: {0}": "Not yet answered: {0}",
+  "Tutup waktu menjawab sekarang?": "Close the answer window now?",
+  "Menutup waktu menjawab menghentikan mereka juga. Sisa waktunya tetap tersimpan dan inject ini bisa diselesaikan lewat Susulan, tapi mereka tidak bisa melanjutkan sambil ruangan membahas inject ini, karena pembahasannya akan terdengar.": "Closing the answer window stops them too. Their remaining time is kept and this inject can still be completed through Catch-up, but they cannot keep working while the room discusses this inject, because the discussion would be overheard.",
+  "Ya, tutup": "Yes, close it",
+  "Inject yang ditinggalkan dan masih bisa diselesaikan": "Injects left unfinished that can still be completed",
+  "Susulan": "Catch-up",
+  "Belum selesai di inject ini: {0}.": "Not finished on this inject: {0}.",
+  "Inject ini tidak punya batas waktu, jadi jendelanya tetap terbuka untuk mereka.": "This inject has no time limit, so their window stays open.",
+  "Sisa waktu mereka {0} dan tidak hangus. Perangkat mereka akan menawarkan dua pilihan: selesaikan inject ini dulu, atau ikut pindah sekarang.": "They have {0} left and it is not forfeited. Their device will offer two choices: finish this inject first, or move on now.",
+  "Inject ini juga tetap bisa dibuka lagi lewat Susulan, selama kuncinya belum dibacakan.": "This inject can also be reopened through Catch-up, as long as its key has not been read out.",
+  "Unit tidak selesai pada waktu yang sama. Kalau sebagian unit sudah mengirim jawabannya, Anda boleh lanjut ke inject berikutnya tanpa menunggu yang lain, lalu kembali ke sini untuk menyelesaikan inject yang tertinggal. Sisa waktu unit itu disimpan, jadi mereka tidak mendapat waktu baru dan nilainya tetap sebanding dengan unit yang mengerjakan tepat waktu.": "Units do not finish at the same moment. Once some units have sent their answers, you may move to the next inject without waiting for the rest, then come back here to finish the inject that was left behind. That unit's remaining time is preserved, so they get no fresh clock and their score stays comparable with the units that answered on time.",
+  "Inject {0} sedang berjalan sebagai susulan.": "Inject {0} is running as a catch-up.",
+  "tanpa batas waktu": "no time limit",
+  "sisa {0}": "{0} left",
+  "Susulan dijalankan fasilitator utama.": "Catch-up is run by the lead facilitator.",
+  "Seluruh ruangan akan kembali ke inject {0} dengan sisa waktu {1}.": "The whole room returns to inject {0} with {1} remaining.",
+  "tanpa batas": "no limit",
+  "Unit yang sudah menjawab hanya melihat: jawabannya terkunci dan tidak bisa diubah. Kuncinya belum boleh dibacakan sebelum susulan ini ditutup, karena jawaban yang benar akan terdengar seluruh ruangan.": "Units that already answered can only watch: their answers are locked and cannot be changed. Do not read out the key before this catch-up closes, because the correct answer would be heard by the whole room.",
+  "Ya, buka susulan": "Yes, open catch-up",
+  "Buka susulan": "Open catch-up",
+  "Ruangan sudah lanjut ke inject {0}.": "The room has moved on to inject {0}.",
+  "Anda masih mengerjakan inject {0}, dan sisa waktunya tetap berjalan.": "You are still working on inject {0}, and its clock is still running.",
+  "Selesaikan dulu di sini, atau ikut pindah sekarang. Kalau pindah, jawaban inject ini yang belum terkirim tidak akan tercatat.": "Finish here first, or move on now. If you move on, any answer for this inject you have not sent will not be recorded.",
+  "Ikut ke inject {0} sekarang": "Move to inject {0} now",
+  "Inject {0} masih terbuka untuk unit Anda.": "Inject {0} is still open for your unit.",
+  "Waktunya masih berjalan. Kembali ke sana kalau ingin menyelesaikannya.": "Its clock is still running. Go back if you want to finish it.",
+  "Kembali ke inject {0}": "Back to inject {0}",
+  "Inject {0} dibuka kembali sebagai susulan.": "Inject {0} has been reopened as a catch-up.",
+  "Unit yang belum menjawab bisa mengisi sekarang dengan sisa waktunya. Jawaban yang sudah masuk terkunci dan tidak bisa diubah.": "Units that have not answered can answer now with their remaining time. Answers already in are locked and cannot be changed.",
+  "Susulan, sisa waktu": "Catch-up, time remaining",
+  "Jawaban unit Anda sudah masuk dan terkunci selama susulan": "Your unit's answer is in and locked for this catch-up",
+  "Sudah masuk dan terkunci selama susulan": "Sent and locked for this catch-up",
+  "Kunci inject itu sudah dibuka, jadi susulan tidak bisa dijalankan lagi.": "That inject's key has already been read out, so catch-up can no longer be run.",
+  "Semua unit sudah menjawab inject itu.": "Every unit has already answered that inject.",
+  "Waktu inject itu sudah habis terpakai.": "That inject's time is fully used up.",
   " · {0} dicentang": " · {0} ticked",
   ", esai {0}": ", essay {0}",
   ", tapi sedang offline": ", but is currently offline",
@@ -3790,6 +5448,7 @@ const EN = {
   "Batal": "Cancel",
   "Batas waktu default (detik, 0 = tanpa batas)": "Default time limit (seconds, 0 = no limit)",
   "Batas waktu esai (detik, 0 = tanpa batas)": "Essay time limit (seconds, 0 = no limit)",
+  "Belum ada inject yang bisa direkap. Sebuah inject masuk ke daftar ini setelah waktu menjawabnya pernah dibuka, karena sebelum itu belum ada jawaban untuk dibahas. Membuka ruangan baru juga mengosongkan daftar ini.": "No inject can be recapped yet. An inject joins this list once its answering time has been opened, because before that there are no answers to discuss. Opening a new room also clears this list.",
   "Belum ada kabar dari server.": "Nothing from the server yet.",
   "Belum ada kode.": "No codes yet.",
   "Belum ada unit yang mengambil kursi untuk inject ini": "No unit has taken a seat for this inject yet",
@@ -3810,6 +5469,7 @@ const EN = {
   "Briefing": "Briefing",
   "Buat kode": "Create code",
   "Buat satu kode untuk tiap orang, dan tentukan sendiri apa yang boleh ia lakukan. Kode ini bukan kode unit, jadi tidak bisa dipakai peserta untuk bergabung.": "Create one code per person and decide yourself what they may do. This is not a unit code, so participants cannot use it to join.",
+  "Buka inject yang sudah dijalankan": "Open an inject that has already run",
   "buka jawaban": "open answering",
   "Buka jawaban": "Open answers",
   "Buka jawaban otomatis saat waktu habis": "Open answers automatically when time runs out",
@@ -3827,7 +5487,6 @@ const EN = {
   "dari {0} kursi": "of {0} seats",
   "dari {0} poin yang tersedia untuk unit Anda": "of {0} points available to your unit",
   "Debrief": "Debrief",
-  "detik": "seconds",
   "Detik": "Seconds",
   "Di latihan ini memang tidak sama, jadi poin mentah akan menguntungkan yang ditanya lebih banyak.": "In this exercise they are not the same, so raw points would favour whoever was asked more.",
   "Dibuat internal dengan bantuan AI": "Built in house with AI assistance",
@@ -3858,11 +5517,24 @@ const EN = {
   "Ini jawaban untuk seluruh unit.": "This is the answer for the whole unit.",
   "Inject": "Inject",
   "Inject berikutnya": "Next inject",
+  "sorot unit": "highlight unit",
+  "ke unit disorot": "next highlighted unit",
+  "ke unit salah": "next unit with wrong answers",
+  "Unit disorot": "Highlighted unit",
+  "Perlu dibahas": "Discuss this",
+  "Ada jawaban salah": "Has wrong answers",
+  "Klik untuk menyorot atau melepas sorotan unit ini": "Click to highlight or unhighlight this unit",
+  "sorot salah": "highlight wrong",
+  "sorot": "highlight",
+  "salah": "wrong",
   "Inject ini tidak melibatkan unit Anda. Simak saja.": "This inject does not involve your unit. Just follow along.",
   "Inject ini tidak punya esai": "This inject has no essay",
   "Inject ini tidak punya teks skenario. Sampaikan dari catatan Anda.": "This inject has no scenario text. Deliver it from your own notes.",
+  "Inject yang sudah dijalankan, lengkap dengan jawaban tiap unit dan kuncinya. Pakai ini untuk menyambungkan inject sekarang dengan keputusan sebelumnya.": "Injects that have already run, with every unit answer and the key. Use this to connect the current inject to earlier decisions.",
+  "Inject yang sudah lewat beserta jawaban yang unit Anda kirim. Hanya bisa dibaca, jawabannya tidak bisa diubah lagi.": "Past injects and the answers your unit sent. Read only, the answers can no longer be changed.",
   "Inject {0}": "Inject {0}",
   "Inject {0} punya lebih dari satu Kondisi. Hanya yang pertama yang ditampilkan.": "Inject {0} has more than one Situation. Only the first is shown.",
+  "Inject {0} sebelumnya": "Previous inject {0}",
   "Inject {0} tidak punya teks Kondisi.": "Inject {0} has no Situation text.",
   "Inject {0}: ditandai checkbox tapi sel Jawaban tidak berisi opsi, jadi diperlakukan sebagai esai.": "Inject {0}: marked as checkbox but the Answer cell holds no options, so it is treated as an essay.",
   "jawaban benar": "correct answers",
@@ -3876,6 +5548,7 @@ const EN = {
   "Jawaban terbaik": "Best answer",
   "Jawaban terkirim": "Answer sent",
   "Jawaban unit": "Unit answer",
+  "Jawaban unit Anda": "Your unit answer",
   "Jawaban unit Anda sudah tercatat.": "Your unit's answer has been recorded.",
   "Jumlah pertanyaan berskor per unit tidak sama ({0}). Poin mentah akan menguntungkan yang ditanya lebih banyak, jadi peringkat dihitung dari persentase maksimum tiap unit sendiri. Poin mentah tetap ditampilkan.": "The number of scored questions per unit is uneven ({0}). Raw points would favour whoever was asked more, so the ranking is computed from each unit's percentage of its own maximum. Raw points are still shown.",
   "Jumlah soal": "Questions",
@@ -3898,10 +5571,12 @@ const EN = {
   "Kode fasilitator itu tidak dikenali.": "That facilitator code is not recognised.",
   "Kode unit Anda": "Your unit code",
   "Kolom *Tipe* opsional menentukan langsung: `pg`, `checkbox` atau `esai`. Kosongkan, atau hilangkan kolomnya, dan bentuk sel Jawaban yang menentukan.": "The optional *Type* column decides outright: `choice`, `checkbox` or `essay`. Leave it blank, or leave the column out, and the shape of the Answer cell decides.",
+  "Kolom *Sorot* opsional menandai unit yang perlu dibahas di inject itu. Isi `ya` (atau `x`, `1`) di baris unit tersebut, dan judul unitnya disorot kuning saat diskusi. Saat diskusi, tombol `S` memindahkan layar ke unit yang disorot berikutnya.": "The optional *Sorot* (Highlight) column marks the units to focus on in that inject. Put `ya` (or `x`, `1`) on that unit's row and its heading is highlighted in yellow during discussion. During discussion, the `S` key moves the screen to the next highlighted unit.",
   "Kondisi": "Situation",
   "kosong": "empty",
   "Kosongkan semua, ikuti angka default": "Clear them all and follow the default",
   "kuat": "strong",
+  "Kunci": "Key",
   "Kunci jawaban": "Answer key",
   "Kunci jawaban sudah tampil di semua layar.": "The answer key is showing on every screen.",
   "Kuncinya adalah": "The key is",
@@ -3917,7 +5592,10 @@ const EN = {
   "Latihan Tabletop": "Tabletop Exercise",
   "lemah": "weak",
   "Lepas": "Release",
+  "Lepas dari proyektor": "Clear from projector",
+  "Lihat inject yang sudah lewat": "Look at past injects",
   "Lihat jawaban model": "Show model answer",
+  "Lihat jawaban unit Anda": "See your unit answer",
   "Maks": "Max",
   "Maks unit": "Unit max",
   "Manual (Anda yang menilai)": "Manual (you grade)",
@@ -3997,10 +5675,14 @@ const EN = {
   "Rata detik": "Avg seconds",
   "Rata nilai esai": "Avg essay grade",
   "rata-rata skor unit": "average unit score",
+  "Rekap": "Recap",
+  "Rekap inject": "Inject recap",
+  "Rekap inject sebelumnya": "Recap of an earlier inject",
   "Rincian per Peran": "Breakdown by Role",
+  "Riwayat": "History",
   "Salah": "Wrong",
   "sangat kuat": "very strong",
-  "Satu baris per pertanyaan, berisi *Inject No.*, *Kondisi*, *Peran*, *Siklus*, *Pertanyaan* dan *Jawaban*. Kolom *Waktu* opsional, mengatur lama menjawab untuk inject itu dalam menit.": "One row per question, holding *Inject No.*, *Situation*, *Role*, *Cycle*, *Question* and *Answer*. The *Time* column is optional and sets how long that inject may be answered, in minutes.",
+  "Satu baris per pertanyaan, berisi *Inject No.*, *Kondisi*, *Peran*, *Siklus*, *Pertanyaan* dan *Jawaban*. Kolom *Waktu* opsional, dalam menit. Angka pada baris pertama sebuah inject mengatur waktu inject itu; angka berbeda pada baris unit lain memberi unit tersebut jam sendiri.": "One row per question, holding *Inject No.*, *Situation*, *Role*, *Cycle*, *Question* and *Answer*. The *Time* column is optional, in minutes. A number on an inject's first row sets that inject's window; a different number on another unit's row gives that unit a clock of its own.",
   "Satu jawaban untuk seluruh unit. Putuskan bersama, lalu ketuk.": "One answer for the whole unit. Decide together, then tap.",
   "satu kursi": "one seat",
   "Satu kursi per unit bisnis. Kode menentukan unitnya, dan perangkat pertama yang memakainya memegang kursi itu. Perangkat kedua dengan kode sama akan ditolak.": "One seat per business unit. The code decides the unit, and the first device to use it holds that seat. A second device with the same code is refused.",
@@ -4039,6 +5721,7 @@ const EN = {
   "Sudah tampil di semua perangkat. Menunggu fasilitator utama membuka waktu menjawab.": "Showing on every device. Waiting for the lead facilitator to open the answering time.",
   "Tambah": "Add",
   "Tampilan di layar": "What the screens show",
+  "Tampilkan di proyektor": "Show on projector",
   "tampilkan kunci": "show key",
   "Tampilkan kunci jawaban": "Show answer key",
   "Tampilkan nama unit": "Show unit names",
@@ -4064,10 +5747,12 @@ const EN = {
   "Unduh CSV jawaban": "Download answers CSV",
   "Unduh statistik inject": "Download inject statistics",
   "unit": "units",
+  "dipilih": "picked",
   "Unit": "Unit",
   "Unit Anda sudah masuk": "Your unit is in",
   "Unit ditanya": "Units asked",
   "unit ikut": "units taking part",
+  "Unit ini tidak hadir di inject itu.": "This unit was not present for that inject.",
   "Unit ini tidak menjawab.": "This unit did not answer.",
   "Unit kerja": "Business unit",
   "Unit lain mungkin masih menulis esai. Tunggu fasilitator membuka sesi diskusi.": "Other units may still be writing essays. Wait for the facilitator to open the discussion.",
@@ -4085,6 +5770,7 @@ const EN = {
   "Ya": "Yes",
   "Ya, lanjut": "Yes, continue",
   "{0} belum dinilai": "{0} not yet graded",
+  "{0} dari 10": "{0} out of 10",
   "{0} dtk": "{0} s",
   "{0} hal yang perlu dicek": "{0} things to check",
   "{0} jam": "{0} hours",
